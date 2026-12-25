@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import uuid
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import paths
@@ -111,7 +112,11 @@ def package_options_compatible(
     """True when stored download options match the request (legacy = accept).
 
     Empty request or empty stored field → compatible. Mismatch → force CDN.
+    ``requested_*`` holds what was asked for when the site did not have it, so
+    asking again finds the closest version instead of downloading it every time.
     """
+    from .download_options import normalize_resolution
+
     want_res = _norm_opt(resolution)
     want_fmt = _norm_opt(format)
     if want_res in ("", "default", "auto"):
@@ -124,10 +129,14 @@ def package_options_compatible(
     have_fmt = _norm_opt(
         manifest.get("download_format") or manifest.get("format") or ""
     )
-    if want_res and have_res and want_res != have_res:
-        return False
-    if want_fmt and have_fmt and want_fmt != have_fmt:
-        return False
+    if want_res and have_res:
+        known = {normalize_resolution(have_res)}
+        known.add(normalize_resolution(str(manifest.get("requested_resolution") or have_res)))
+        if normalize_resolution(want_res) not in known:
+            return False
+    if want_fmt and have_fmt:
+        if want_fmt not in (have_fmt, _norm_opt(manifest.get("requested_format") or "")):
+            return False
     return True
 
 
@@ -318,8 +327,9 @@ def find_reusable_online_asset(
     asset_type: str = "mesh",
     resolution: str = "",
     format: str = "",
+    any_format: bool = False,
 ) -> Tuple[str, str]:
-    """BlenderKit-style local reuse.
+    """BlenderKit-style local reuse. ``any_format`` accepts a saved copy in any format.
 
     Returns ``(path, origin)`` where origin is ``\"library\"``, ``\"cache\"``, or
     ``\"\"`` when nothing reusable was found.
@@ -331,7 +341,7 @@ def find_reusable_online_asset(
         asset_name=asset_name,
         asset_type=asset_type,
         resolution=resolution,
-        format=format,
+        format="" if any_format else format,
     )
     if lib:
         return lib, "library"
@@ -453,6 +463,66 @@ def remove_staging_after_library_copy(staged_path: str, cache_dir: str) -> bool:
     return True
 
 
+def _version_label(manifest: Dict[str, Any]) -> str:
+    """Readable size/format of a package, e.g. ``high fbx``."""
+    parts = [_norm_opt(manifest.get(k) or "") for k in ("download_resolution", "download_format")]
+    return " ".join(p for p in parts if p)
+
+
+def _is_same_package(old: Dict[str, Any], new: Dict[str, Any]) -> bool:
+    """Same asset in the same size and format — safe to replace with a fresh copy."""
+    old_id, new_id = _norm_opt(old.get("asset_id") or ""), _norm_opt(new.get("asset_id") or "")
+    if not old or old_id != new_id:
+        return False
+    return package_options_compatible(
+        old,
+        resolution=str(new.get("download_resolution") or ""),
+        format=str(new.get("download_format") or ""),
+    )
+
+
+def choose_package_folder(parent: str, asset_name: str, manifest: Dict[str, Any]) -> str:
+    """Folder for a download that never belongs to a different package.
+
+    Site names are not unique (Fab has several "Rock Surface"), and another size of
+    the same asset may be used by a saved .blend. Only an identical one is replaced.
+    """
+    name = safe_asset_folder_name(asset_name)
+    label = safe_asset_folder_name(_version_label(manifest)) if _version_label(manifest) else ""
+    short_id = safe_asset_folder_name(str(manifest.get("asset_id") or ""))[:8]
+    names = [name]
+    if label:
+        names.append(f"{name} {label}")
+    if short_id:
+        names.append(f"{name} {short_id}")
+        if label:
+            names.append(f"{name} {short_id} {label}")
+    names += [f"{names[-1]} {n}" for n in range(2, 100)]
+    for candidate in names:
+        path = os.path.join(parent, candidate)
+        if not package_has_content(path) or _is_same_package(
+            read_bundle_manifest(path), manifest
+        ):
+            return path
+    raise RuntimeError("Too many library folders with the same name.")
+
+
+def _swap_in_package(work: str, dest: str) -> None:
+    """Replace ``dest`` with the finished ``work`` folder; keep the old one on failure."""
+    old = ""
+    if os.path.exists(dest):
+        old = f"{work}-old"
+        os.rename(dest, old)
+    try:
+        os.rename(work, dest)
+    except OSError:
+        if old:
+            os.rename(old, dest)
+        raise
+    if old:
+        shutil.rmtree(old, ignore_errors=True)
+
+
 def stage_to_library(
     staged_path: str,
     *,
@@ -466,18 +536,69 @@ def stage_to_library(
     extra_manifest: Optional[Dict[str, Any]] = None,
     preview_image: str = "",
 ) -> str:
-    """Copy/move staged files into Online Downloads/<source>/<Type>/<Name>/."""
-    type_folder = type_folder_for_asset(asset_type)
+    """Copy/move staged files into Online Downloads/<source>/<Type>/<Name>/.
+
+    The package is built in a temporary folder and swapped in when complete, so a
+    failed or cancelled save never destroys a copy the user already has.
+    """
     safe_name = safe_asset_folder_name(asset_name)
-    dest = paths.online_downloads_dir(library_root)
-    dest = os.path.join(dest, source_id, type_folder, safe_name)
-    paths.ensure_dir(os.path.dirname(dest))
-    if os.path.exists(dest):
+    parent_dir = os.path.join(
+        paths.online_downloads_dir(library_root), source_id, type_folder_for_asset(asset_type)
+    )
+    paths.ensure_dir(parent_dir)
+    manifest = {
+        "source_id": source_id,
+        "name": asset_name,
+        "display_name": asset_name,
+        "asset_type": asset_type,
+        "version": 1,
+    }
+    if extra_manifest:
+        manifest.update(extra_manifest)
+    final = choose_package_folder(parent_dir, asset_name, manifest)
+    label = _version_label(manifest)
+    if label and os.path.basename(final) == f"{safe_name} {safe_asset_folder_name(label)}":
+        manifest["display_name"] = f"{asset_name} ({label})"
+    dest = os.path.join(parent_dir, f".ual-{uuid.uuid4().hex[:8]}")
+    try:
+        _fill_package(
+            staged_path, dest, source_id=source_id, asset_name=asset_name,
+            asset_type=asset_type, keep_cache=keep_cache, cache_dir=cache_dir,
+            progress=progress, manifest=manifest, preview_image=preview_image,
+        )
+        try:
+            _swap_in_package(dest, final)
+        except OSError:
+            # Old copy is locked (open in another program): save next to it instead
+            final = f"{final} {uuid.uuid4().hex[:4]}"
+            os.rename(dest, final)
+    finally:
         shutil.rmtree(dest, ignore_errors=True)
+    # Keep cache OFF: remove per-asset staging (covers cross-drive copy residue
+    # and leftovers after partial same-volume moves).
+    if not keep_cache and cache_dir:
+        remove_staging_after_library_copy(staged_path, cache_dir)
+    return final
+
+
+def _fill_package(
+    staged_path: str,
+    dest: str,
+    *,
+    source_id: str,
+    asset_name: str,
+    asset_type: str,
+    keep_cache: bool,
+    cache_dir: str,
+    progress: Optional[Callable[[str], None]],
+    manifest: Dict[str, Any],
+    preview_image: str,
+) -> None:
+    """Write files, manifest, preview and Fab sidecar into the new folder ``dest``."""
+    safe_name = safe_asset_folder_name(asset_name)
     if progress:
         progress(f"Saving to library: {safe_name}")
 
-    original_staged = os.path.normpath(staged_path)
     src = staged_path
     # Sniff misnamed ZIPs — never gate on extension alone
     if os.path.isfile(src):
@@ -537,20 +658,6 @@ def stage_to_library(
     else:
         raise FileNotFoundError(staged_path)
 
-    # Keep cache OFF: remove per-asset staging (covers cross-drive copy residue
-    # and leftovers after partial same-volume moves).
-    if not keep_cache and cache_dir:
-        remove_staging_after_library_copy(original_staged, cache_dir)
-
-    manifest = {
-        "source_id": source_id,
-        "name": asset_name,
-        "display_name": asset_name,
-        "asset_type": asset_type,
-        "version": 1,
-    }
-    if extra_manifest:
-        manifest.update(extra_manifest)
     # Keep identity fields even when extra_manifest omitted keys
     if preview_image and not manifest.get("thumb_path"):
         manifest["has_embedded_preview"] = True
@@ -560,25 +667,16 @@ def stage_to_library(
     if source_id == "fab":
         from .fab_import_sidecar import write_fab_sidecar_for_bundle
 
-        asset_id = str(manifest.get("asset_id") or (extra_manifest or {}).get("asset_id") or "").strip()
+        asset_id = str(manifest.get("asset_id") or "").strip()
         write_fab_sidecar_for_bundle(
             dest,
             asset_name=asset_name,
             asset_id=asset_id or safe_name,
             asset_type=asset_type,
-            quality=str(
-                (extra_manifest or {}).get("download_resolution")
-                or manifest.get("download_resolution")
-                or ""
-            ),
-            fmt=str(
-                (extra_manifest or {}).get("download_format")
-                or manifest.get("download_format")
-                or ""
-            ),
-            mesh_lod=str((extra_manifest or {}).get("fab_mesh_lod") or ""),
+            quality=str(manifest.get("download_resolution") or ""),
+            fmt=str(manifest.get("download_format") or ""),
+            mesh_lod=str(manifest.get("fab_mesh_lod") or ""),
         )
-    return dest
 
 
 def register_and_stage_online_download(
@@ -621,6 +719,33 @@ def register_and_stage_online_download(
         extra_manifest=meta,
         preview_image=preview_image,
     )
+
+
+def delivered_options(
+    metadata: Dict[str, Any], resolution: Optional[str], format: Optional[str]
+) -> Tuple[str, str, Dict[str, str], str]:
+    """What the site really sent: ``(resolution, format, manifest extras, note)``.
+
+    Connectors that fall back to another size or format report it in the asset's
+    metadata; the note tells the user when it is not what they picked.
+    """
+    want_res, want_fmt = _norm_opt(resolution or ""), _norm_opt(format or "")
+    got_res = _norm_opt(metadata.get("actual_quality") or "") or want_res
+    got_fmt = _norm_opt(metadata.get("actual_format") or "") or want_fmt
+    extras: Dict[str, str] = {}
+    if want_res and got_res != want_res:
+        extras["requested_resolution"] = want_res
+    if want_fmt and got_fmt != want_fmt:
+        extras["requested_format"] = want_fmt
+    note = ""
+    if extras:
+        asked = " ".join(extras.values())
+        got = " ".join(p for p in (
+            got_res if "requested_resolution" in extras else "",
+            got_fmt if "requested_format" in extras else "",
+        ) if p)
+        note = f"{asked} isn't offered, used {got}"
+    return got_res, got_fmt, extras, note
 
 
 def prepare_reusable_asset_for_import(

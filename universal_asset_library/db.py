@@ -185,7 +185,7 @@ def query_assets(
     query: str = "",
     asset_type: str = "ALL",
     favorites: Optional[List[str]] = None,
-    limit: int = 500,
+    limit: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     sql = "SELECT * FROM assets WHERE 1=1"
     params: List[Any] = []
@@ -228,7 +228,7 @@ def query_assets(
     sql += " ORDER BY name COLLATE NOCASE"
     # Favorites use Python norm-key match (Windows case / slash-safe).
     # Avoid SQL IN + early LIMIT which can miss favorites sorted later by name.
-    if favorites is None:
+    if favorites is None and limit is not None:
         sql += " LIMIT ?"
         params.append(limit)
     rows = [dict(r) for r in conn.execute(sql, params).fetchall()]

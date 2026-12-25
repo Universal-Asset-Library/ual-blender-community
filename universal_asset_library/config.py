@@ -143,12 +143,14 @@ DEFAULTS: Dict[str, Any] = {
         "material_blend_live_noise_amount": 1.0,
         "material_blend_blend_normals": True,
         "strip_megascans_billboard_lods": True,
-        "fab_unit_scale_mode": "cm_to_m",
+        "fab_unit_scale_mode": "auto",
         "normal_map_space": "OPENGL",
         "texture_naming_profile": "auto",
         "normalize_scale": False,
         "pivot_to_base": False,
         "place_at_world_origin": True,
+        "drop_placement": "surface",
+        "drop_align_to_surface": True,
         "organize_into_collection": True,
         "unit_scale": 1.0,
         "match_size_on_import": False,
@@ -251,8 +253,9 @@ def coerce_config(raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     except Exception:
         pass
     imp = cfg.setdefault("import", {})
-    scale = str(imp.get("fab_unit_scale_mode") or "cm_to_m").lower()
-    imp["fab_unit_scale_mode"] = scale if scale in ("auto", "off", "cm_to_m") else "cm_to_m"
+    # Old "cm_to_m" / "off" never changed the placed size, so both mean "auto" now
+    scale = str(imp.get("fab_unit_scale_mode") or "auto").lower()
+    imp["fab_unit_scale_mode"] = "force_cm" if scale == "force_cm" else "auto"
     nspace = str(imp.get("normal_map_space") or "OPENGL").upper()
     imp["normal_map_space"] = nspace if nspace in ("OPENGL", "DIRECTX") else "OPENGL"
     profile = str(imp.get("texture_naming_profile") or "auto").lower()
@@ -294,6 +297,9 @@ def coerce_config(raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     imp["normalize_scale"] = bool(imp.get("normalize_scale", False))
     imp["pivot_to_base"] = bool(imp.get("pivot_to_base", False))
     imp["place_at_world_origin"] = bool(imp.get("place_at_world_origin", True))
+    drop = str(imp.get("drop_placement") or "surface").lower()
+    imp["drop_placement"] = "origin" if drop == "origin" else "surface"
+    imp["drop_align_to_surface"] = bool(imp.get("drop_align_to_surface", True))
     imp["organize_into_collection"] = bool(imp.get("organize_into_collection", True))
     imp["match_size_on_import"] = bool(imp.get("match_size_on_import", False))
     try:

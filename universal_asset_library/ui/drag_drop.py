@@ -14,6 +14,7 @@ also start this modal after a short drag threshold (see ``ual.select_*_index``).
 
 from __future__ import annotations
 
+import math
 import os
 
 import bpy
@@ -29,8 +30,17 @@ from .. import online_download
 from .. import paths
 from .. import tasks_queue
 from .. import thumbnails
+from ..drop_placement import (
+    UP,
+    facing_normal,
+    fit_surface,
+    ground_plane_intersection,
+    snap_on_plane,
+    surface_samples,
+)
 from ..indexer import classify_path
 from ..sources import get_source
+from .gpu_overlay_draw import draw_rect, draw_text, fit_text
 from .operators import (
     _cfg,
     _ensure_progress_timer,
@@ -39,7 +49,7 @@ from .operators import (
     _ui,
     sync_download_progress_to_ui,
 )
-from ..ui_strings import MSG_ONLINE_ACCESS, friendly_error
+from ..ui_strings import MSG_ONLINE_ACCESS, friendly_error, import_failure_message
 
 try:
     import blf
@@ -48,8 +58,44 @@ except ImportError:  # pragma: no cover
 
 # Active Drop modal (for cancel_all_interactions / unregister)
 _active_drag_op = None
+# Drops released while still downloading: they wait in the background for the file
+_waiting_drops: list = []
 # UNIFORM_COLOR builtin is stable for the drag ghost — look up once, not per frame.
 _ghost_shader = None
+# Progress markers for waiting drops (one shared draw handler)
+_waiting_draw_handle = None
+# Ground further than this many view distances away is "at the horizon"
+_MAX_GROUND_DISTANCE = 20.0
+_TURN_STEP = math.radians(45.0)
+_DROP_KEYS = "Shift tilt/upright · Ctrl grid · R turn · Esc cancel"
+
+
+def cancel_waiting_drops() -> None:
+    """Stop background drops (add-on disable). Their modals end on the next event."""
+    for op in list(_waiting_drops):
+        try:
+            op._cancelled = True
+            if op._task_id:
+                download_progress.request_cancel(op._task_id)
+            op._cleanup(bpy.context)
+        except Exception:
+            pass
+    _waiting_drops.clear()
+    _sync_waiting_draw_handler()
+
+
+def _can_place_now(context) -> bool:
+    """False while the user is mid-transform or outside Object Mode.
+
+    A waiting drop imports from a timer, so it must not interrupt other work.
+    """
+    if getattr(context, "mode", "OBJECT") != "OBJECT":
+        return False
+    try:
+        running = [str(op.bl_idname) for op in context.window.modal_operators]
+    except Exception:
+        return True
+    return not any(name.startswith("TRANSFORM_OT_") for name in running)
 
 
 def force_cancel_active(context=None) -> None:
@@ -154,9 +200,18 @@ def _view3d_space(area):
 
 
 def raycast_viewport_object(context, mouse_x: int, mouse_y: int, *, area=None, region=None):
-    """Raycast from the mouse into the 3D View (BlenderKit material-drop target).
+    """Mesh under the mouse (material-drop target), or ``None``."""
+    hit = raycast_viewport_surface(context, mouse_x, mouse_y, area=area, region=region)
+    if hit is None or getattr(hit["object"], "type", "") != "MESH":
+        return None
+    return hit
 
-    Returns ``{"object", "location", "normal", "face_index"}`` or ``None``.
+
+def raycast_viewport_surface(context, mouse_x: int, mouse_y: int, *, area=None, region=None):
+    """Raycast from the mouse onto any visible surface (mesh, curve, text, instance).
+
+    Returns ``{"object", "location", "normal", "face_index", "matrix"}`` or ``None``;
+    ``normal`` points at the viewer.
     Pass ``area``/``region`` when the caller already resolved the VIEW_3D WINDOW
     under the cursor (avoids a second ``screen.areas`` scan per MOUSEMOVE).
     """
@@ -180,27 +235,24 @@ def raycast_viewport_object(context, mouse_x: int, mouse_y: int, *, area=None, r
     ray_origin = view3d_utils.region_2d_to_origin_3d(region, rv3d, coord)
     try:
         depsgraph = context.evaluated_depsgraph_get()
-        result, location, normal, index, obj, _matrix = context.scene.ray_cast(
+        result, location, normal, index, obj, matrix = context.scene.ray_cast(
             depsgraph, ray_origin, view_vector
         )
     except Exception:
         return None
     if not result or obj is None:
         return None
-    if getattr(obj, "type", "") != "MESH":
-        return None
     return {
         "object": obj,
         "location": location,
-        "normal": normal,
+        "normal": facing_normal(normal, view_vector),
         "face_index": index,
+        "matrix": matrix,
     }
 
 
 def _ground_plane_intersection(ray_origin, ray_direction, *, z: float = 0.0):
     """Intersect a view ray with the horizontal plane at ``z`` (world)."""
-    from ..drop_placement import ground_plane_intersection
-
     hit = ground_plane_intersection(ray_origin, ray_direction, z=z)
     if hit is None:
         return None
@@ -215,9 +267,10 @@ def _ground_plane_intersection(ray_origin, ray_direction, *, z: float = 0.0):
 def resolve_drop_location(context, mouse_x: int, mouse_y: int):
     """World position under the mouse for mesh placement.
 
-    Prefer a stable geometry raycast hit. Grazing / near-parallel hits fall
-    back to ground plane Z=0. Empty space uses ground, then a depth plane
-    through the **existing** 3D cursor (read-only — never write ``scene.cursor``).
+    The surface under the mouse wins at any angle: falling back to Z=0 on grazing
+    hits put assets under hilly terrain at eye level. Empty space uses the ground,
+    unless that point is near the horizon or the view is side-on; then the asset
+    lands at the depth of the view centre, where the user is looking.
     Returns ``(location_vector_or_None, hit_dict_or_None)``.
     """
     try:
@@ -225,8 +278,6 @@ def resolve_drop_location(context, mouse_x: int, mouse_y: int):
         from mathutils import Vector
     except ImportError:
         return None, None
-    from ..drop_placement import is_grazing_hit
-
     area, region = _view3d_window_under_mouse(mouse_x, mouse_y)
     if area is None or region is None:
         return None, None
@@ -241,28 +292,172 @@ def resolve_drop_location(context, mouse_x: int, mouse_y: int):
     view_vector = view3d_utils.region_2d_to_vector_3d(region, rv3d, coord)
     ray_origin = view3d_utils.region_2d_to_origin_3d(region, rv3d, coord)
 
-    hit = raycast_viewport_object(
+    hit = raycast_viewport_surface(
         context, mouse_x, mouse_y, area=area, region=region
     )
     if hit and hit.get("location") is not None:
-        normal = hit.get("normal")
-        if normal is not None and is_grazing_hit(view_vector, normal):
-            ground = _ground_plane_intersection(ray_origin, view_vector, z=0.0)
-            if ground is not None:
-                return ground, None
-        else:
-            return hit["location"], hit
+        return hit["location"], hit
 
+    center = Vector(rv3d.view_location)
     ground = _ground_plane_intersection(ray_origin, view_vector, z=0.0)
     if ground is not None:
-        return ground, None
-    # Read-only depth reference — never write scene.cursor during drop preview
+        far = _MAX_GROUND_DISTANCE * max(float(rv3d.view_distance), 1.0)
+        if (ground - center).length <= far:
+            return ground, None
+    return view3d_utils.region_2d_to_location_3d(region, rv3d, coord, center), None
+
+
+def _grid_step(context, area) -> float:
+    """Size of one viewport grid square in Blender units."""
     try:
-        depth_loc = context.scene.cursor.location.copy()
+        space = _view3d_space(area)
+        unit = float(context.scene.unit_settings.scale_length) or 1.0
+        step = float(space.overlay.grid_scale_unit) / unit
+        if step > 0.0:
+            return step
     except Exception:
-        depth_loc = Vector((0.0, 0.0, 0.0))
-    loc = view3d_utils.region_2d_to_location_3d(region, rv3d, coord, depth_loc)
-    return loc, None
+        pass
+    return 1.0
+
+
+def _blender_grid_snap_on(context) -> bool:
+    """True when Blender's own snapping (magnet) is on and set to the grid."""
+    try:
+        tools = context.scene.tool_settings
+        return bool(tools.use_snap) and bool({"INCREMENT", "GRID"} & set(tools.snap_elements))
+    except Exception:
+        return False
+
+
+def _surface_under_asset(context, target: dict, radius: float):
+    """``(location, normal)`` averaged over the asset's footprint on the hit object."""
+    location, normal = target["location"], target["normal"]
+    obj = context.scene.objects.get(target["object"]) if target["object"] else None
+    if obj is None or radius <= 0.0 or not target.get("matrix"):
+        return location, normal
+    try:
+        from mathutils import Matrix, Vector
+
+        depsgraph = context.evaluated_depsgraph_get()
+        to_world = Matrix(target["matrix"])
+        to_local = to_world.inverted()
+        up = Vector(normal)
+        reach = radius * 0.7
+
+        def on_surface(point):
+            start = to_local @ (Vector(point) + up * reach)
+            end = to_local @ (Vector(point) - up * reach)
+            ray = end - start
+            # The object alone is tested, so the new asset is never hit
+            found, spot, _n, _i = obj.ray_cast(
+                start, ray, distance=ray.length, depsgraph=depsgraph
+            )
+            return tuple(to_world @ spot) if found else None
+
+        ring = [on_surface(p) for p in surface_samples(location, normal, reach)]
+        middle = on_surface(location) or location  # grid snap moved it off the hit
+        return fit_surface(middle, normal, ring)
+    except Exception as exc:  # noqa: BLE001 — the single hit is still a good answer
+        print(f"[UAL] surface fit skipped: {exc}")
+        return location, normal
+
+
+def _task_text(task_id: str) -> tuple:
+    """``(factor, text)`` for a running download."""
+    for task in download_progress.snapshot_tasks():
+        if task["task_id"] == task_id:
+            return download_progress.task_bar_target_factor(task)[0], download_progress.bar_text(task)
+    return 1.0, "Placing…"
+
+
+def _draw_target_ring(op, region) -> None:
+    """Circle and up-line on the surface: shows where and at what tilt it lands."""
+    target = getattr(op, "_target", None)
+    if not target:
+        return
+    from bpy_extras import view3d_utils
+    from mathutils import Vector
+
+    rv3d = bpy.context.region_data
+    if rv3d is None:
+        return
+    location, normal = target["location"], op._up_axis(target)
+    # Constant size on screen, whatever the zoom
+    size = 0.06 * float(rv3d.view_distance)
+    if rv3d.is_perspective:
+        eye = rv3d.view_matrix.inverted().translation
+        size = 0.06 * (eye - Vector(location)).length
+    tip = tuple(location[i] + normal[i] * size for i in range(3))
+    points = surface_samples(location, normal, size, 32)
+
+    def screen(point):
+        return view3d_utils.location_3d_to_region_2d(region, rv3d, Vector(point))
+
+    ring = [screen(p) for p in points]
+    axis = [screen(location), screen(tip)]
+    # Heading mark, so R (turn) is visible
+    turn = int(round(op._spin / math.tau * 32)) % 32
+    heading = [axis[0], ring[turn]]
+    gpu.state.blend_set("ALPHA")
+    gpu.state.line_width_set(2.0)
+    shader = gpu.shader.from_builtin("UNIFORM_COLOR")
+    shader.bind()
+    shader.uniform_float("color", (0.89, 0.44, 0.12, 0.95))
+    for line in (ring + ring[:1], axis, heading):
+        if all(p is not None for p in line):
+            batch_for_shader(shader, "LINE_STRIP", {"pos": [tuple(p) for p in line]}).draw(shader)
+    gpu.state.line_width_set(1.0)
+    gpu.state.blend_set("NONE")
+
+
+def _draw_waiting_markers() -> None:
+    """Name and progress at each spot where a downloading asset will appear."""
+    from bpy_extras import view3d_utils
+    from mathutils import Vector
+
+    region, rv3d = bpy.context.region, bpy.context.region_data
+    if region is None or rv3d is None:
+        return
+    for op in list(_waiting_drops):
+        try:
+            spot = op._placed["location"]
+            pos = view3d_utils.location_3d_to_region_2d(region, rv3d, Vector(spot))
+            if pos is None:
+                continue
+            factor, text = _task_text(op._task_id)
+            x, y, w = float(pos[0]) - 80.0, float(pos[1]) + 10.0, 160.0
+            draw_rect(x, y, w, 38.0, (0.1, 0.1, 0.1, 0.9))
+            draw_rect(x + 6, y + 5, w - 12, 5.0, (0.25, 0.25, 0.25, 1.0))
+            draw_rect(x + 6, y + 5, (w - 12) * factor, 5.0, (0.89, 0.44, 0.12, 1.0))
+            draw_text(fit_text(op._asset_name, w - 12, size=11), x + 6, y + 25, size=11)
+            draw_text(text, x + 6, y + 13, size=10, color=(0.75, 0.75, 0.75, 1.0))
+        except Exception:
+            continue
+
+
+def _sync_waiting_draw_handler() -> None:
+    """Draw markers only while something is waiting."""
+    global _waiting_draw_handle
+    if _waiting_drops and _waiting_draw_handle is None:
+        _waiting_draw_handle = bpy.types.SpaceView3D.draw_handler_add(
+            _draw_waiting_markers, (), "WINDOW", "POST_PIXEL"
+        )
+    elif not _waiting_drops and _waiting_draw_handle is not None:
+        try:
+            bpy.types.SpaceView3D.draw_handler_remove(_waiting_draw_handle, "WINDOW")
+        except Exception:
+            pass
+        _waiting_draw_handle = None
+
+
+def _tag_view3d_redraw(context) -> None:
+    try:
+        for window in context.window_manager.windows:
+            for area in window.screen.areas:
+                if area.type == "VIEW_3D":
+                    area.tag_redraw()
+    except Exception:
+        pass
 
 
 def _draw_drag_ghost(op) -> None:
@@ -289,6 +484,10 @@ def _draw_drag_ghost(op) -> None:
     ):
         return
 
+    try:
+        _draw_target_ring(op, ctx_region)
+    except Exception:
+        pass
     x = mx - int(ctx_region.x)
     y = my - int(ctx_region.y)
     size = int(getattr(op, "_ghost_size", 72) or 72)
@@ -336,9 +535,9 @@ def _draw_drag_ghost(op) -> None:
     try:
         label = getattr(op, "_asset_name", "") or "Asset"
         hint = (
-            "Release LMB to drop · Esc cancel"
+            "Release to drop"
             if op._state == "ready"
-            else "Downloading… ghost ready · Esc cancels download"
+            else f"{_task_text(op._task_id)[1]} · release to place here when ready"
         )
         font_id = 0
         blf.size(font_id, 12)
@@ -349,6 +548,9 @@ def _draw_drag_ghost(op) -> None:
         blf.color(font_id, 0.75, 0.75, 0.75, 1.0)
         blf.position(font_id, ox, oy - 32, 0)
         blf.draw(font_id, hint)
+        if getattr(op, "_target", None):
+            blf.position(font_id, ox, oy - 47, 0)
+            blf.draw(font_id, _DROP_KEYS)
     except Exception:
         pass
 
@@ -386,6 +588,10 @@ class UAL_OT_drop_import(bpy.types.Operator):
                     cfg=cfg,
                     place_at_origin=False,
                 )
+                failed = import_failure_message(result)
+                if failed:
+                    self.report({"ERROR"}, failed)
+                    return {"CANCELLED"}
                 _place_at_cursor(result.get("objects") or [])
             except Exception as exc:  # noqa: BLE001
                 _report_error(self, exc)
@@ -398,17 +604,19 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
 
     Drag from a grid tile or the toolbar drag icon, move in the 3D View,
     **release LMB** to import. Materials/textures assign to the mesh under the
-    mouse (raycast). Meshes spawn at **world origin** with the base on Z=0
-    (same as Import — always visible / aligned when the view looks at origin).
-    The scene 3D cursor is **not** moved. Esc cancels.
+    mouse (raycast). Releasing while an online asset is still downloading keeps
+    that spot and frees Blender; the asset is placed when the file is ready.
+    Meshes land on the surface under the cursor and follow its slope (Shift:
+    upright, Ctrl: grid, R: turn), or at the world origin when that is set in
+    Preferences. The scene 3D cursor is **not** moved. Esc cancels.
     """
 
     bl_idname = "ual.asset_drag_drop"
     bl_label = "Drop into Scene"
     bl_description = (
         "Download (if online) and drop the asset. Materials apply to the object "
-        "under the mouse; meshes spawn at world origin with base on the ground. "
-        "Release LMB to drop, Esc to cancel."
+        "under the mouse; meshes land on the surface you point at. "
+        "Shift: tilt or upright. Ctrl: snap to grid. R: turn. Esc: cancel."
     )
     bl_options = {"REGISTER", "UNDO"}
 
@@ -431,8 +639,16 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
     _icon_id = 0
     _skip_releases = 0
     _snap = None  # immutable drag_snapshot dict
-    _drop_location = None
+    _target = None  # where a mesh would land now (see _find_target)
+    _spin = 0.0
+    _shift = False
+    _ctrl = False
+    _align = True
+    _at_origin = False
+    _note = ""  # "raw isn't offered, used high"
     _last_ghost_area = None
+    _placed = None  # drop target frozen on release while still downloading
+    _told_waiting = False
 
     def invoke(self, context, event):
         global _active_drag_op
@@ -448,8 +664,16 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
         self._mouse_x = event.mouse_x
         self._mouse_y = event.mouse_y
         self._ghost_size = max(56, min(int((cfg.get("ui") or {}).get("thumb_size", 88) or 88), 128))
-        self._drop_location = None
+        imp = cfg.get("import") or {}
+        self._target = None
+        self._spin = 0.0
+        self._shift = self._ctrl = False
+        self._align = bool(imp.get("drop_align_to_surface", True))
+        self._at_origin = imp.get("drop_placement") == "origin"
+        self._note = ""
         self._last_ghost_area = None
+        self._placed = None
+        self._told_waiting = False
         # Toolbar button: invoke on LMB PRESS — ignore that click's RELEASE so we
         # do not instantly drop. Grid drag hands off on MOUSEMOVE — drop on RELEASE.
         self._skip_releases = (
@@ -502,6 +726,7 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
 
             # BlenderKit-style: reuse Online Downloads / cache before CDN
             from ..download_options import (
+                format_is_auto,
                 preferred_format_from_ui,
                 preferred_resolution_from_ui,
                 resolve_download_resolution,
@@ -540,6 +765,7 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
                 asset_type=str(snap.get("asset_type") or "mesh"),
                 resolution=str(resolved_res or ""),
                 format=str(preferred_fmt or ""),
+                any_format=format_is_auto(ui),
             )
             if reused_path:
                 try:
@@ -566,13 +792,17 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
                     f"UAL Drop: {snap['name']} ({where}) — release LMB to drop, Esc cancel"
                 )
             else:
+                key = download_progress.asset_key(sid, str(snap.get("asset_id") or ""))
+                if download_progress.is_downloading(key):
+                    self.report({"INFO"}, f"{snap['name']} is already downloading")
+                    return {"CANCELLED"}
                 if not download_progress.can_start_download():
                     self.report(
                         {"WARNING"},
                         "Too many downloads at once (max 3). Wait or cancel one.",
                     )
                     return {"CANCELLED"}
-                self._header = f"UAL Drop: {snap['name']} (downloading… Esc cancel)"
+                self._header = f"UAL Drop: {snap['name']} (downloading… release LMB to place when ready, Esc cancel)"
                 self._start_online_download(context, cfg, snap)
         else:
             if not ui.assets:
@@ -638,7 +868,9 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
 
         token_kwargs = token_kwargs_for_source(source_id, cfg)
 
-        task_id = download_progress.start_task(asset_name, phase="download")
+        task_id = download_progress.start_task(
+            asset_name, phase="download", key=download_progress.asset_key(source_id, asset_id)
+        )
         self._task_id = task_id
         self._state = "downloading"
         ui = _ui(context)
@@ -648,7 +880,7 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
         _ensure_progress_timer()
 
         copy_to_library = bool((cfg.get("online") or {}).get("copy_to_library", True))
-        holder = {"path": "", "error": "", "cancelled": False, "index_error": ""}
+        holder = {"path": "", "error": "", "cancelled": False, "index_error": "", "note": ""}
         # Snapshot N-panel overrides on the main thread (worker must not touch RNA)
         from ..download_options import (
             preferred_format_from_ui,
@@ -690,6 +922,9 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
                     fmt=fmt,
                 )
                 local = src.download(asset, res, fmt, cache_dest, **token_kwargs)
+                res, fmt, extras, holder["note"] = online_download.delivered_options(
+                    asset.metadata, res, fmt
+                )
                 if download_progress.is_cancelled(task_id):
                     holder["cancelled"] = True
                     return
@@ -716,6 +951,7 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
                         thumb_url=thumb_url,
                         resolution=str(res or ""),
                         format=str(fmt or ""),
+                        extra_manifest=extras,
                     )
                 holder["path"] = local
                 if (cfg.get("online") or {}).get("index_downloads", True) and holder["path"]:
@@ -741,7 +977,11 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
             def done():
                 download_progress.finish_task(task_id)
                 sync_download_progress_to_ui()
-                if holder["cancelled"] or self._cancelled:
+                try:
+                    cancelled = holder["cancelled"] or self._cancelled
+                except ReferenceError:
+                    return  # Esc already ended this drag and Blender freed it
+                if cancelled:
                     self._state = "done"
                     self._error = "cancelled"
                     return
@@ -763,12 +1003,14 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
                 except Exception:
                     pass
                 self._local_path = holder["path"] or ""
+                self._note = holder["note"]
                 self._state = "ready"
                 self._header = f"UAL Drop: {asset_name} — release LMB to drop, Esc cancel"
-                try:
-                    bpy.context.workspace.status_text_set(self._header)
-                except Exception:
-                    pass
+                if self._placed is None:
+                    try:
+                        bpy.context.workspace.status_text_set(self._header)
+                    except Exception:
+                        pass
                 index_msg = str(holder.get("index_error") or "").strip()
                 if index_msg:
                     # Download+drop still proceed; Library grid may be stale until Rebuild Index.
@@ -809,15 +1051,113 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
                 pass
         self._last_ghost_area = area
 
+    def _up_axis(self, target: dict):
+        """Direction the asset's top points: the surface normal, or straight up."""
+        upright = self._shift if self._align else not self._shift
+        return UP if upright else target["normal"]
+
+    def _find_target(self, context):
+        """Where a mesh would land for the current mouse position and keys."""
+        if self._at_origin or canonical_import_type(self._asset_type) != "mesh":
+            return None
+        location, hit = resolve_drop_location(context, self._mouse_x, self._mouse_y)
+        if location is None:
+            return None
+        normal = tuple(hit["normal"]) if hit else UP
+        location = tuple(location)
+        if self._ctrl != _blender_grid_snap_on(context):
+            area, _region = _view3d_window_under_mouse(self._mouse_x, self._mouse_y)
+            location = snap_on_plane(location, normal, _grid_step(context, area))
+        return {
+            # Names / plain copies only: the object may be deleted or undone meanwhile
+            "object": hit["object"].name if hit else "",
+            "matrix": tuple(tuple(row) for row in hit["matrix"]) if hit else None,
+            "location": location,
+            "normal": normal,
+        }
+
+    def _refresh_target(self, context) -> None:
+        self._target = self._find_target(context)
+        self._tag_ghost_areas(context)
+
+    def _place_mesh(self, context, objs, target) -> None:
+        """Stand the imported meshes on ``target`` (its tilt and turn included)."""
+        from .. import geo_import
+
+        up = self._up_axis(target)
+        location = target["location"]
+        fitted, normal = _surface_under_asset(
+            context, target, geo_import.footprint_radius(objs)
+        )
+        if up is not UP:
+            location, up = fitted, normal
+        geo_import.place_objects_at(objs, location, normal=up, spin=self._spin)
+
+    def _modal_waiting(self, context, event):
+        """Already released: never block input, just place the asset when it is ready."""
+        if self._cancelled:
+            self._cleanup(context)
+            return {"CANCELLED"}
+        if event.type != "TIMER":
+            return {"PASS_THROUGH"}
+        if self._state == "downloading":
+            _tag_view3d_redraw(context)  # move the progress marker
+            return {"PASS_THROUGH"}
+        if self._state == "done":
+            self._cleanup(context)
+            if self._error and self._error != "cancelled":
+                msg = friendly_error(self._error)
+                _set_status(context, msg)
+                self.report({"ERROR"}, msg)
+            return {"CANCELLED"}
+        if not _can_place_now(context):
+            if not self._told_waiting:
+                self._told_waiting = True
+                _set_status(
+                    context, f"{self._asset_name} is ready — return to Object Mode to place it"
+                )
+            return {"PASS_THROUGH"}
+        return self._confirm_import(context)
+
+    def _place_when_ready(self, context) -> None:
+        """Freeze the drop target under the mouse and give the viewport back."""
+        hit = raycast_viewport_object(context, self._mouse_x, self._mouse_y)
+        location, _hit = resolve_drop_location(context, self._mouse_x, self._mouse_y)
+        target = self._find_target(context)
+        if target:
+            location = target["location"]
+        elif self._at_origin and canonical_import_type(self._asset_type) == "mesh":
+            location = (0.0, 0.0, 0.0)
+        # Names / plain copies only: the object may be deleted or undone meanwhile
+        self._placed = {
+            "object": hit["object"].name if hit else "",
+            "face_index": hit.get("face_index") if hit else None,
+            "location": tuple(location) if location is not None else None,
+            "target": target,
+        }
+        _waiting_drops.append(self)
+        _sync_waiting_draw_handler()
+        self._end_drag_ui(context)
+
     def modal(self, context, event):
+        if self._placed is not None:
+            return self._modal_waiting(context, event)
+
+        keys = (bool(getattr(event, "shift", False)), bool(getattr(event, "ctrl", False)))
+        if keys != (self._shift, self._ctrl):
+            self._shift, self._ctrl = keys
+            self._refresh_target(context)
+        if event.type == "R" and self._target:
+            if event.value == "PRESS":
+                self._spin = (self._spin + _TURN_STEP) % math.tau
+                self._tag_ghost_areas(context)
+            return {"RUNNING_MODAL"}
+
         if event.type == "MOUSEMOVE":
             self._mouse_x = event.mouse_x
             self._mouse_y = event.mouse_y
             # Preview drop point via ghost only — do not move scene.cursor
-            if self._state == "ready":
-                loc, _hit = resolve_drop_location(context, self._mouse_x, self._mouse_y)
-                self._drop_location = loc
-            self._tag_ghost_areas(context)
+            self._refresh_target(context)
             return {"RUNNING_MODAL"}
 
         if event.type == "ESC" and event.value == "PRESS":
@@ -845,7 +1185,7 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
             if self._skip_releases > 0:
                 self._skip_releases -= 1
                 return {"RUNNING_MODAL"}
-            if self._state == "ready":
+            if self._state in {"ready", "downloading"}:
                 if not mouse_over_eligible_drop_view3d(self._mouse_x, self._mouse_y):
                     self._cancelled = True
                     if self._task_id:
@@ -856,9 +1196,13 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
                         "Drop cancelled — release over a 3D View (not Outliner/Properties)",
                     )
                     return {"CANCELLED"}
-                return self._confirm_import(context)
+                if self._state == "ready":
+                    return self._confirm_import(context)
+                self._place_when_ready(context)
+                return {"RUNNING_MODAL"}
 
-        if self._state == "downloading":
+        # Orbit / zoom / keys stay live while downloading; only the drop click is ours
+        if self._state == "downloading" and event.type == "LEFTMOUSE":
             return {"RUNNING_MODAL"}
 
         return {"PASS_THROUGH"}
@@ -888,31 +1232,39 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
             if not atype_hint:
                 atype_hint = canonical_import_type(classify_path(path) or "")
             is_material = atype_hint in MATERIAL_DROP_TYPES
-            want_origin = bool(
-                (cfg.get("import") or {}).get("place_at_world_origin", True)
-            )
-            # Materials need the mesh under the cursor. Do not use
-            # resolve_drop_location: grazing hits discard the object (mesh
-            # placement fallback) and the texture never lands on the cube.
-            if is_material:
+            placed = self._placed
+            if placed is not None:
+                target = None
+                face_index = None
+                spot = placed["target"]
+                if is_material and placed["object"]:
+                    target = context.scene.objects.get(placed["object"])
+                    face_index = placed["face_index"] if target is not None else None
+                if target is None:
+                    # The selection may have changed while waiting — never assign to it
+                    cfg = {
+                        **cfg,
+                        "import": {
+                            **(cfg.get("import") or {}),
+                            "apply_material_to_selected": False,
+                        },
+                    }
+            elif is_material:
                 hit = raycast_viewport_object(context, self._mouse_x, self._mouse_y)
                 target = hit.get("object") if hit else None
                 face_index = hit.get("face_index") if hit else None
-                hit_loc = hit.get("location") if hit else None
+                spot = None
             else:
-                drop_loc, hit = resolve_drop_location(
-                    context, self._mouse_x, self._mouse_y
-                )
                 target = None
                 face_index = None
-                hit_loc = hit.get("location") if hit else drop_loc
+                spot = self._find_target(context)
             result = import_routing.perform_typed_import(
                 path,
                 asset_type=atype_hint or None,
                 cfg=cfg,
                 target_object=target if is_material else None,
                 face_index=face_index if is_material else None,
-                place_at_origin=(want_origin and not is_material),
+                place_at_origin=False,
                 asset_name=str(
                     self._asset_name or snap.get("name") or ""
                 ),
@@ -928,13 +1280,10 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
                 from ..megascans_billboard import filter_alive_objects
 
                 objs = filter_alive_objects(objs)
-                if want_origin:
-                    # Ensure base-on-ground at (0,0,0) even if import skipped
+                if spot:
+                    self._place_mesh(context, objs, spot)
+                else:
                     geo_import.place_at_world_origin(objs, snap_base=True)
-                elif hit_loc is not None:
-                    _place_at_location(objs, hit_loc)
-                elif self._drop_location is not None:
-                    _place_at_location(objs, self._drop_location)
             atype = canonical_import_type(
                 result.get("asset_type") or atype_hint or self._asset_type
             )
@@ -952,11 +1301,17 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
                     _set_status(context, "Material built (select a mesh to assign)", -1)
                     self.report({"INFO"}, "Material built — select a mesh or drop onto one")
             else:
-                where = "at world origin" if want_origin else (
-                    "at drop point" if hit_loc is not None else "in view"
-                )
-                _set_status(context, f"Drop import complete ({where})", -1)
-                self.report({"INFO"}, f"Asset dropped into scene ({where})")
+                if not spot:
+                    where = "at the world origin"
+                elif spot["object"]:
+                    where = f"on {spot['object']}"
+                else:
+                    where = "on the ground"
+                msg = f"Placed {self._asset_name or 'asset'} {where}"
+                if self._note:
+                    msg += f" ({self._note})"
+                _set_status(context, msg, -1)
+                self.report({"INFO"}, msg)
         except Exception as exc:  # noqa: BLE001
             self._cleanup(context)
             _report_error(self, exc)
@@ -965,13 +1320,23 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
         return {"FINISHED"}
 
     def _cleanup(self, context):
-        global _active_drag_op
+        """End the gesture: timer, ghost, hover state, status text."""
         if self._timer is not None:
             try:
                 context.window_manager.event_timer_remove(self._timer)
             except Exception:
                 pass
             self._timer = None
+        if self in _waiting_drops:
+            # Drag UI already ended on release; a newer drag may own it now
+            _waiting_drops.remove(self)
+            _sync_waiting_draw_handler()
+            _tag_view3d_redraw(context)
+            return
+        self._end_drag_ui(context)
+
+    def _end_drag_ui(self, context):
+        global _active_drag_op
         if self._draw_handle is not None:
             try:
                 bpy.types.SpaceView3D.draw_handler_remove(self._draw_handle, "WINDOW")
@@ -1034,6 +1399,7 @@ def register():
 
 def unregister():
     force_cancel_active(None)
+    cancel_waiting_drops()
     for km, kmi in addon_keymaps:
         km.keymap_items.remove(kmi)
     addon_keymaps.clear()

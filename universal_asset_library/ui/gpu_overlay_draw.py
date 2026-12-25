@@ -146,6 +146,110 @@ def draw_text(text: str, x: float, y: float, *, size: int = 12, color=(1, 1, 1, 
     blf.draw(font_id, text)
 
 
+def fit_text(text: str, max_w: float, *, size: int) -> str:
+    """Shorten ``text`` with an ellipsis so it stays inside ``max_w`` pixels."""
+    text = str(text or "")
+    if blf is None or not text:
+        return text
+    try:
+        blf.size(0, size)
+        if float(blf.dimensions(0, text)[0]) <= max_w:
+            return text
+        while text and float(blf.dimensions(0, text + "…")[0]) > max_w:
+            text = text[:-1]
+        return text.rstrip() + "…"
+    except Exception:
+        return text
+
+
+# Status line above the picture on the big preview card (before UI scale)
+PREVIEW_STATUS_BAND = 18.0
+
+
+def draw_preview_card(
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    *,
+    image_path: str,
+    name: str,
+    details: Sequence[Tuple[str, str]],
+    status: str,
+    footer_h: float,
+    scale: float = 1.0,
+    auth_gated: bool = False,
+    in_library: bool = False,
+) -> None:
+    """Big preview card shared by the N-panel hover and the asset bar.
+
+    Text follows Blender's Resolution Scale so it stays readable on HiDPI screens.
+    """
+    s = max(0.75, float(scale or 1.0))
+
+    def px(value: float) -> int:
+        return max(8, int(round(value * s)))
+
+    pad = 10.0 * s
+    inner_w = w - pad * 2
+    band = PREVIEW_STATUS_BAND * s
+    draw_rect(x, y, w, h, (0.1, 0.1, 0.1, 0.95))
+    img = (x + 8.0, y + footer_h, w - 16.0, max(48.0, h - footer_h - band))
+    # Dark well behind the image so letterboxed mesh thumbs stay readable.
+    draw_rect(*img, (0.110, 0.110, 0.110, 1))
+    if not (image_path and draw_image(image_path, *img, fit="contain")):
+        draw_image(
+            os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "placeholder_thumb.png"),
+            *img,
+            fit="contain",
+        )
+    if in_library:
+        draw_rect_outline(*img, LIBRARY_GREEN, thickness=1.5)
+
+    y_text = y + 6.0 * s
+    label_w = 58.0 * s
+    for label, value in reversed(list(details)[-4:]):  # bottom-up
+        label = (label or "").strip()
+        value = (value or "").strip()
+        if not label and not value:
+            continue
+        if label and value:
+            draw_text(label, x + pad, y_text, size=px(10), color=(0.55, 0.55, 0.55, 1))
+            draw_text(
+                fit_text(value, inner_w - label_w, size=px(11)),
+                x + pad + label_w,
+                y_text,
+                size=px(11),
+                color=(0.82, 0.82, 0.82, 1),
+            )
+        else:
+            text = value or label
+            if auth_gated and not label:
+                text = f"{text} · Sign in required"
+            draw_text(
+                fit_text(text, inner_w, size=px(11)),
+                x + pad,
+                y_text,
+                size=px(11),
+                color=(0.72, 0.72, 0.72, 1),
+            )
+        y_text += 13.0 * s
+    draw_text(
+        fit_text(name or "Asset", inner_w, size=px(13)),
+        x + pad,
+        y_text + 2.0 * s,
+        size=px(13),
+        color=(1, 1, 1, 1),
+    )
+    draw_text(
+        fit_text(status, inner_w, size=px(10)),
+        x + pad,
+        y + h - 13.0 * s,
+        size=px(10),
+        color=(0.85, 0.7, 0.4, 1),
+    )
+
+
 def draw_chip(
     x: float,
     y: float,

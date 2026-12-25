@@ -39,6 +39,7 @@ try:
 except ImportError:  # pure tests / no Blender
     bpy = None  # type: ignore
 
+from .. import download_progress
 from .. import thumbnails
 from .. import selection_keys
 from ..ui_strings import item_is_auth_gated
@@ -229,6 +230,11 @@ def footer_reserve_px(ui_unit: float) -> float:
     return float(_FOOTER_RESERVE_UI) * max(1.0, float(ui_unit or _UI_UNIT_PX))
 
 
+def downloads_reserve_units(count: int) -> float:
+    """Room for the Downloads panel below the grid: its header plus one box per task."""
+    return 1.2 + 2.9 * count if count > 0 else 0.0
+
+
 def window_items(items, start: int, count: int) -> list:
     """Slice a bpy collection or sequence without requiring Python slicing."""
     if items is None or count <= 0:
@@ -280,11 +286,7 @@ def viewport_from_context(context, ui, *, online: bool, mode: str):
     except Exception:
         chrome = 120.0
     footer = footer_reserve_px(unit)
-    try:
-        if bool(getattr(ui, "download_active", False)):
-            footer += 2.4 * unit
-    except Exception:
-        pass
+    footer += downloads_reserve_units(download_progress.active_download_count()) * unit
 
     reserve_lock = False
     try:

@@ -17,8 +17,8 @@ from typing import Any, Dict, List, Optional, Tuple
 # Soft target for one label line in a ~180–220px sidebar
 _MAX_LABEL = 28
 
-ADDON_VERSION = "0.3.100"
-CHANGELOG_BLURB = "ambientCG thumbs fixed"
+ADDON_VERSION = "0.3.101"
+CHANGELOG_BLURB = "Drop on any surface"
 SCOPE_MY_LIBRARY = "My Library"
 SCOPE_ONLINE = "Online Sources"
 PREFERENCES_TAB_PREVIEWS = "Previews"
@@ -27,6 +27,7 @@ MATERIAL_BLEND_SETS_PICK_TIP = "Pick, Collection, or + — not drag into list"
 # Shared operator / toast copy (ASCII-safe; Blender info bar truncates ~160 chars)
 MSG_ONLINE_ACCESS = "Turn on Allow Online Access in Blender Preferences → System"
 MSG_SELECT_ASSET = "Select an asset first — click the name under the preview"
+MSG_NO_MAPS = "No PBR maps found in this package. Check the download folder or try another asset."
 MSG_EMPTY_DOWNLOAD = "Download finished but no file was saved. Try again."
 MSG_GENERIC_ERROR = "Something went wrong. Try again."
 MSG_NETWORK = "Couldn't reach the site. Check your internet and try again."
@@ -258,7 +259,7 @@ def estimate_assets_chrome_ui_units(
     - UI region category tabs (Item / Tool / View / UAL) above all panels
     - Main: header → scope → gap → filter row (Search+Type+View) → Source (online)
       → optional capability line (WIDE only)
-    - Assets: header → toolbar → Size/Format ``layout.box()`` (online) → grid
+    - Assets: header → toolbar → Size/Format row (online) → grid
 
     Download progress lives in the Downloads *child* panel below Assets, so
     ``download_active`` does not add chrome above the grid.
@@ -289,9 +290,8 @@ def estimate_assets_chrome_ui_units(
     y += 1.15 * rows
     if rows >= 2:
         y += 0.15  # separator between wrapped toolbar rows
-    # Online Size/Format is ``layout.box()`` + prop row — taller than a bare row.
     opt = max(0, min(2, int(download_option_rows or 0)))
-    y += 2.15 * opt
+    y += 1.15 * opt
     y += 0.35
     return y
 
@@ -421,6 +421,20 @@ def _strip_exception_prefix(text: str) -> str:
         if raw.startswith(prefix):
             raw = raw[len(prefix) :].strip()
     return raw
+
+
+def import_failure_message(result: Any) -> str:
+    """Artist-facing reason when ``perform_typed_import`` did not import; '' on success.
+
+    The router returns ``ok: False`` instead of raising for some failures, and a
+    material package without usable maps comes back with ``material: None``.
+    """
+    data = result if isinstance(result, dict) else {}
+    if not data.get("ok"):
+        return friendly_error(data.get("error") or "Import failed")
+    if data.get("asset_type") in ("material_set", "texture") and data.get("material") is None:
+        return MSG_NO_MAPS
+    return ""
 
 
 def friendly_error(exc_or_text: Any) -> str:

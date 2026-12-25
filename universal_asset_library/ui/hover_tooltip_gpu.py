@@ -9,12 +9,11 @@ UILayout chrome into the N-panel (no grid shift / flicker).
 
 from __future__ import annotations
 
-import os
 from typing import Optional, Tuple
 
 import bpy
 
-from ..hover_hit import npanel_tooltip_rect
+from ..hover_hit import fit_preview_size, npanel_tooltip_rect
 
 _draw_handle = None
 
@@ -23,7 +22,7 @@ def _tooltip_size_px() -> float:
     try:
         from . import hover_preview
 
-        return float(max(160, min(int(hover_preview._preview_size()), 400)))
+        return float(hover_preview._preview_size())
     except Exception:
         return 320.0
 
@@ -97,17 +96,6 @@ def _find_view3d_regions(context) -> Tuple[Optional[object], Optional[object]]:
     return first
 
 
-def _placeholder_path() -> str:
-    try:
-        from .. import thumbnails
-
-        return os.path.join(
-            os.path.dirname(thumbnails.__file__), "data", "placeholder_thumb.png"
-        )
-    except Exception:
-        return ""
-
-
 def _draw_callback():
     """POST_PIXEL: floating preview when N-panel hover is armed."""
     try:
@@ -127,8 +115,11 @@ def _draw_callback():
     window_region, ui_region = _find_view3d_regions(context)
     if window_region is None:
         return
-    # Only draw in the WINDOW region pass
-    if getattr(context, "region", None) is not None and context.region.type != "WINDOW":
+    # The handler runs for every 3D View — draw only beside the hovered sidebar
+    region = getattr(context, "region", None)
+    if region is not None and region.as_pointer() != window_region.as_pointer():
+        return
+    if not hover_preview.cursor_is_in_window(context):
         return
 
     data = hover_preview.resolve_current_preview(context)
@@ -136,9 +127,9 @@ def _draw_callback():
         return
 
     hit = getattr(hover_preview, "_grid_hit", None) or {}
-    hover_index = int(getattr(hover_preview, "_hover_index", -1) or -1)
+    hover_index = int(hover_preview._hover_index)
     if hover_index < 0:
-        hover_index = int(data.get("index", -1) or -1)
+        hover_index = int(data.get("index", -1))
     tile_cy = _tile_center_y_ui(hover_index, hit)
     if tile_cy is None:
         # Hovered absolute index is outside the visible window (e.g. mid-scroll
@@ -147,11 +138,10 @@ def _draw_callback():
             return
         tile_cy = float(ui_region.height) * 0.5 if ui_region else float(window_region.height) * 0.5
 
-    tip_size = _tooltip_size_px()
     details = list(data.get("details") or [])
-    chrome = float(hover_tooltip_chrome_height(len(details) or 1))
-    # Top status strip above the thumb
-    status_band = 16.0
+    scale = hover_preview._ui_unit(context) / 20.0
+    footer_h = float(hover_tooltip_chrome_height(len(details) or 1)) * scale
+    chrome = footer_h + bar_draw.PREVIEW_STATUS_BAND * scale
     ui_x = float(ui_region.x) if ui_region else float(window_region.x + window_region.width)
     ui_y = float(ui_region.y) if ui_region else float(window_region.y)
     tx, ty, tw, th = npanel_tooltip_rect(
@@ -162,82 +152,31 @@ def _draw_callback():
         window_region_y=float(window_region.y),
         ui_region_y=ui_y,
         tile_center_y_ui=float(tile_cy),
-        size=tip_size,
-        chrome_height=chrome + status_band,
+        size=fit_preview_size(
+            _tooltip_size_px(),
+            avail_w=ui_x - float(window_region.x) - 16.0,
+            avail_h=float(window_region.height) - 16.0,
+            chrome_height=chrome,
+        ),
+        chrome_height=chrome,
     )
-
-    bar_draw.draw_rect(tx, ty, tw, th, (0.1, 0.1, 0.1, 0.95))
-    footer_h = chrome
-    img_bottom = ty + footer_h
-    img_h = max(48.0, th - footer_h - status_band - 4.0)
-    # Dark well behind the image so letterboxed mesh thumbs stay readable.
-    bar_draw.draw_rect(tx + 8, img_bottom, tw - 16, img_h, (0.110, 0.110, 0.110, 1))
-    thumb_path = (data.get("thumb_path") or "").strip()
-    drew = False
-    if thumb_path:
-        drew = bar_draw.draw_image(
-            thumb_path, tx + 8, img_bottom, tw - 16, img_h, fit="contain"
-        )
-    if not drew:
-        ph = _placeholder_path()
-        if not (
-            ph
-            and bar_draw.draw_image(
-                ph, tx + 8, img_bottom, tw - 16, img_h, fit="contain"
-            )
-        ):
-            pass  # well already drawn
-
-    name = (data.get("name") or "Asset")[:40]
-    # Bottom stack: name, then labeled meta (License / Source / product)
-    y_text = ty + 6.0
-    line_h = 13.0
-    meta_rows = list(reversed(details[-4:]))  # draw bottom-up
-    for label, value in meta_rows:
-        label = (label or "").strip()
-        value = (value or "").strip()
-        if not label and not value:
-            continue
-        if label and value:
-            bar_draw.draw_text(
-                f"{label}",
-                tx + 10,
-                y_text,
-                size=10,
-                color=(0.55, 0.55, 0.55, 1),
-            )
-            # Value sits after a fixed label column (~58px) for easy scanning
-            bar_draw.draw_text(
-                value[:36],
-                tx + 68,
-                y_text,
-                size=11,
-                color=(0.82, 0.82, 0.82, 1),
-            )
-        else:
-            text = value or label
-            if data.get("auth_gated") and not label:
-                text = f"{text} · Sign in required".strip(" ·")
-            bar_draw.draw_text(
-                text[:48],
-                tx + 10,
-                y_text,
-                size=11,
-                color=(0.72, 0.72, 0.72, 1),
-            )
-        y_text += line_h
-    pin = "Pinned · " if hover_preview.is_pinned() else ""
-    bar_draw.draw_text(pin + name, tx + 10, y_text + 2.0, size=13, color=(1, 1, 1, 1))
     try:
         status = hover_preview.preview_status_label(context)
     except Exception:
         status = "Hover · click name to select"
-    bar_draw.draw_text(
-        status,
-        tx + 10,
-        ty + th - 14,
-        size=10,
-        color=(0.85, 0.7, 0.4, 1),
+    pin = "Pinned · " if hover_preview.is_pinned() else ""
+    bar_draw.draw_preview_card(
+        tx,
+        ty,
+        tw,
+        th,
+        image_path=(data.get("thumb_path") or "").strip(),
+        name=pin + (data.get("name") or "Asset"),
+        details=details,
+        status=status,
+        footer_h=footer_h,
+        scale=scale,
+        auth_gated=bool(data.get("auth_gated")),
     )
 
 

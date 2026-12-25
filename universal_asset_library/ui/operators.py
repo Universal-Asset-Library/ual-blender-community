@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+from types import SimpleNamespace
 from typing import List, Optional, Tuple
 
 import bpy
@@ -32,6 +33,7 @@ from ..ui_strings import (
     MSG_USE_DOWNLOAD,
     friendly_error,
     friendly_status,
+    import_failure_message,
 )
 
 
@@ -70,6 +72,14 @@ def _set_status(context, message: str, progress: int = -1, *, ui=None) -> None:
 
 def _report_error(op, exc_or_text) -> None:
     op.report({"ERROR"}, friendly_error(exc_or_text))
+
+
+def _safe_report(op, level: set, message: str) -> None:
+    """Report from a deferred callback — the operator may already be freed by Blender."""
+    try:
+        op.report(level, message)
+    except ReferenceError:
+        pass
 
 
 def _cfg():
@@ -163,11 +173,16 @@ def _ensure_progress_timer() -> None:
         bpy.app.timers.register(_progress_poll_timer, first_interval=0.1)
 
 
-def _attach_library_thumbs(ui, cache_dir: str, *, limit: int = 250) -> None:
-    """Main-thread: resolve preview files and load PreviewCollection icons."""
-    for index, item in enumerate(ui.assets):
-        if index >= limit:
-            break
+def _attach_library_thumbs(ui, cache_dir: str, *, start: int = 0, limit: int = 250) -> None:
+    """Main-thread: resolve preview files and load PreviewCollection icons.
+
+    Only ``limit`` rows from ``start`` — later rows load as they scroll into view
+    (``_attach_visible_library_thumbs``).
+    """
+    total = len(ui.assets)
+    first = max(0, int(start))
+    for index in range(first, min(total, first + max(0, int(limit)))):
+        item = ui.assets[index]
         thumb = thumbnails.resolve_local_thumb_file(
             cache_dir,
             item.path,
@@ -180,6 +195,24 @@ def _attach_library_thumbs(ui, cache_dir: str, *, limit: int = 250) -> None:
         else:
             # Grid uses square placeholder via resolve_grid_icon_id
             item.preview_icon_id = 0
+
+
+def _attach_visible_library_thumbs(ui, start: int, count: int, cols: int = 1) -> None:
+    """Load previews for the Library/Favorites window just scrolled to.
+
+    Always re-resolves the window: the PreviewCollection is LRU-capped, so rows
+    loaded earlier may have been evicted since.
+    """
+    if ui is None or str(getattr(ui, "scope", "") or "") == "online":
+        return
+    try:
+        cache = str(preferences.load_active_config().get("cache_dir") or "")
+        # Two spare rows cover a slightly taller panel without another scroll
+        _attach_library_thumbs(
+            ui, cache, start=int(start), limit=int(count) + 2 * max(1, int(cols))
+        )
+    except Exception as exc:  # noqa: BLE001 — previews are cosmetic
+        print(f"[UAL] library previews: {exc}")
 
 
 _lib_search_timer = None
@@ -595,15 +628,12 @@ def prioritize_online_thumb_fetch(context, index: int) -> None:
         return
     item = ui.online_results[idx]
     path = (getattr(item, "thumb_path", "") or "").strip()
-    # Disk thumb already present — load hover-quality preview (grid may be small CDN).
+    # Already on disk: the big preview draws this file itself. Leave the tile icon
+    # alone — swapping in a second copy of the same picture made the tile blink.
     if path and os.path.isfile(path):
-        try:
-            hover_icon = thumbnails.icon_id_for_file(path, kind="hover")
-            if hover_icon:
-                item.preview_icon_id = hover_icon
-                _tag_redraw_all()
-        except Exception:
-            pass
+        if not int(getattr(item, "preview_icon_id", 0) or 0):
+            item.preview_icon_id = thumbnails.icon_id_for_file(path, kind="online")
+            _tag_redraw_all()
         return
     sid = (item.source_id or "").strip().lower()
     if not (getattr(item, "thumb_url", "") or "") and sid not in {
@@ -628,13 +658,15 @@ def prioritize_online_thumb_fetch(context, index: int) -> None:
             if idx >= len(ui.online_results):
                 return
             cur = ui.online_results[idx]
+            if cur.source_id != source_id or cur.asset_id != asset_id:
+                return  # a new search put another asset in this slot
             if holder["disk"]:
                 cur.thumb_path = holder["disk"]
                 if holder["url"] and not (cur.thumb_url or "").strip():
                     cur.thumb_url = holder["url"]
                 cur.preview_icon_id = thumbnails.icon_id_for_file(
-                    holder["disk"], kind="hover"
-                ) or thumbnails.icon_id_for_file(holder["disk"], kind="online")
+                    holder["disk"], kind="online"
+                )
                 _tag_redraw_all()
 
         tasks_queue.add_task(done)
@@ -1038,7 +1070,20 @@ class UAL_OT_restore_default_prefs(bpy.types.Operator):
 
     bl_idname = "ual.restore_default_prefs"
     bl_label = "Restore Default Settings"
+    bl_description = (
+        "Reset UAL settings to their defaults. Library folders, cache, tokens and "
+        "favorites are kept"
+    )
     bl_options = {"REGISTER"}
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(
+            self,
+            event,
+            title="Restore Default Settings",
+            message="Library folders, cache, tokens and favorites are kept.",
+            confirm_text="Restore Defaults",
+        )
 
     def execute(self, context):
         prefs = preferences._get_prefs()
@@ -1069,12 +1114,14 @@ class UAL_OT_restore_default_prefs(bpy.types.Operator):
         prefs.material_blend_live_noise_amount = 1.0
         prefs.material_blend_blend_normals = True
         prefs.strip_megascans_billboard_lods = True
-        prefs.fab_unit_scale_mode = "cm_to_m"
+        prefs.fab_unit_scale_mode = "auto"
         prefs.normal_map_space = "OPENGL"
         prefs.texture_naming_profile = "auto"
         prefs.normalize_scale = False
         prefs.pivot_to_base = False
         prefs.place_at_world_origin = True
+        prefs.drop_placement = "surface"
+        prefs.drop_align_to_surface = True
         prefs.organize_into_collection = True
         prefs.unit_scale = 1.0
         prefs.match_size_on_import = False
@@ -1086,7 +1133,9 @@ class UAL_OT_restore_default_prefs(bpy.types.Operator):
         prefs.show_online_diagnostics = False
         prefs.show_all_online_sources = True
         for sid in preferences.SOURCE_IDS:
-            setattr(prefs, f"enable_{sid}", True)
+            prop = f"enable_{sid}"
+            # Sources that need a key are off by default — follow the declared default
+            setattr(prefs, prop, bool(prefs.bl_rna.properties[prop].default))
         for key, value in secrets.items():
             setattr(prefs, key, value)
         if roots:
@@ -2211,6 +2260,15 @@ class UAL_OT_online_load_more(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def _reselect_online_asset(ui, asset_key: str) -> None:
+    """Outline the imported asset — no-op when a new Search / Source removed it."""
+    from .. import selection_keys
+
+    index = selection_keys.index_for_online_key(ui.online_results, asset_key)
+    if index >= 0:
+        selection_keys.apply_online_index(ui, index)
+
+
 class UAL_OT_online_download_import(bpy.types.Operator):
     bl_idname = "ual.online_download_import"
     bl_label = "Download & Import"
@@ -2236,9 +2294,26 @@ class UAL_OT_online_download_import(bpy.types.Operator):
             else int(ui.online_selected_index)
         )
         idx = max(0, min(raw, len(ui.online_results) - 1))
-        item = ui.online_results[idx]
+        from .. import selection_keys
+
+        row = ui.online_results[idx]
+        # Plain copy: Blender frees result rows on a new Search / Source switch, and
+        # the worker below must never read them.
+        item = SimpleNamespace(
+            name=str(row.name or ""),
+            asset_id=str(row.asset_id or ""),
+            source_id=str(row.source_id or ui.online_source or ""),
+            asset_type=str(row.asset_type or ""),
+            thumb_url=str(row.thumb_url or ""),
+            thumb_path=str(row.thumb_path or ""),
+            license_name=str(row.license_name or ""),
+            formats=str(row.formats or ""),
+            resolutions=str(row.resolutions or ""),
+        )
+        asset_key = selection_keys.key_for_online_item(row)
+        del row
         cfg = _cfg()
-        source_id = item.source_id or ui.online_source
+        source_id = item.source_id
         auth_err = _require_download_auth(source_id, cfg)
         if auth_err:
             self.report({"WARNING"}, auth_err)
@@ -2246,6 +2321,7 @@ class UAL_OT_online_download_import(bpy.types.Operator):
             return {"CANCELLED"}
 
         from ..download_options import (
+            format_is_auto,
             preferred_format_from_ui,
             preferred_resolution_from_ui,
             resolve_download_resolution,
@@ -2286,6 +2362,7 @@ class UAL_OT_online_download_import(bpy.types.Operator):
             asset_type=item.asset_type or "mesh",
             resolution=str(resolved_res or ""),
             format=str(preferred_fmt or ""),
+            any_format=format_is_auto(ui),
         )
         if reused_path:
             try:
@@ -2315,36 +2392,36 @@ class UAL_OT_online_download_import(bpy.types.Operator):
                         _fill_library_list(context)
                     except Exception:
                         pass
-                import_routing.perform_typed_import(
+                result = import_routing.perform_typed_import(
                     path,
                     asset_type=item.asset_type,
                     cfg=cfg,
                     asset_name=str(item.name or ""),
                 )
-                if ui.online_results:
-                    from .. import selection_keys
-
-                    selection_keys.apply_online_index(
-                        ui, max(0, min(idx, len(ui.online_results) - 1))
-                    )
+                failed = import_failure_message(result)
+                if failed:
+                    _set_status(context, failed)
+                    self.report({"ERROR"}, failed)
+                    return {"CANCELLED"}
+                _reselect_online_asset(ui, asset_key)
                 where = "library" if reused_origin == "library" else "cache"
                 if where == "library":
                     msg = f"Already in your library — imported {item.name}"
                 else:
                     msg = f"Using a cached download — imported {item.name}"
-                try:
-                    item.in_library = True
-                except Exception:
-                    pass
                 _refresh_online_in_library_flags(context, ui)
                 _set_status(context, msg, -1)
                 self.report({"INFO"}, msg)
             except Exception as exc:  # noqa: BLE001
-                _set_status(context, str(exc))
+                _set_status(context, friendly_error(exc))
                 _report_error(self, exc)
                 return {"CANCELLED"}
             return {"FINISHED"}
 
+        dl_key = download_progress.asset_key(source_id, item.asset_id)
+        if download_progress.is_downloading(dl_key):
+            self.report({"INFO"}, f"{item.name} is already downloading")
+            return {"CANCELLED"}
         if not download_progress.can_start_download():
             self.report(
                 {"WARNING"},
@@ -2357,7 +2434,7 @@ class UAL_OT_online_download_import(bpy.types.Operator):
 
         token_kwargs = _online_token_kwargs(source_id, cfg)
 
-        task_id = download_progress.start_task(item.name, phase="download")
+        task_id = download_progress.start_task(item.name, phase="download", key=dl_key)
         ui.download_active = True
         ui.download_task_id = task_id
         ui.download_label = f"Downloading {item.name}…"
@@ -2366,7 +2443,8 @@ class UAL_OT_online_download_import(bpy.types.Operator):
 
         copy_to_library = bool((cfg.get("online") or {}).get("copy_to_library", True))
 
-        holder = {"path": "", "error": "", "asset_type": item.asset_type, "cancelled": False}
+        holder = {"path": "", "error": "", "asset_type": item.asset_type, "cancelled": False,
+                  "note": ""}
 
         def work():
             download_progress.set_active_task(task_id)
@@ -2392,6 +2470,9 @@ class UAL_OT_online_download_import(bpy.types.Operator):
                     fmt=fmt,
                 )
                 local = src.download(asset, res, fmt, cache_dest, **token_kwargs)
+                res, fmt, extras, holder["note"] = online_download.delivered_options(
+                    asset.metadata, res, fmt
+                )
                 if download_progress.is_cancelled(task_id):
                     holder["cancelled"] = True
                     return
@@ -2417,6 +2498,7 @@ class UAL_OT_online_download_import(bpy.types.Operator):
                         thumb_url=item.thumb_url or "",
                         resolution=str(res or ""),
                         format=str(fmt or ""),
+                        extra_manifest=extras,
                     )
                 holder["path"] = local
                 download_progress.set_phase(task_id, "import", progress=98.0)
@@ -2432,16 +2514,17 @@ class UAL_OT_online_download_import(bpy.types.Operator):
                 sync_download_progress_to_ui()
                 if holder["cancelled"]:
                     _set_status(context, "Download cancelled")
-                    self.report({"WARNING"}, "Download cancelled")
+                    _safe_report(self, {"WARNING"}, "Download cancelled")
                     return
                 if holder["error"]:
-                    _set_status(context, holder["error"])
-                    _report_error(self, holder["error"])
+                    msg = friendly_error(holder["error"])
+                    _set_status(context, msg)
+                    _safe_report(self, {"ERROR"}, msg)
                     return
                 path = holder["path"]
                 if not path:
                     _set_status(context, MSG_EMPTY_DOWNLOAD)
-                    self.report({"ERROR"}, MSG_EMPTY_DOWNLOAD)
+                    _safe_report(self, {"ERROR"}, MSG_EMPTY_DOWNLOAD)
                     return
                 try:
                     if (cfg.get("online") or {}).get("index_downloads", True):
@@ -2457,29 +2540,29 @@ class UAL_OT_online_download_import(bpy.types.Operator):
                             _fill_library_list(context)
                         except Exception:
                             pass
-                    import_routing.perform_typed_import(
+                    result = import_routing.perform_typed_import(
                         path,
                         asset_type=holder["asset_type"],
                         cfg=cfg,
                         asset_name=str(item.name or ""),
                     )
-                    # Keep outline on the online asset that was just imported
-                    if ui.online_results:
-                        from .. import selection_keys
-
-                    selection_keys.apply_online_index(
-                        ui, max(0, min(idx, len(ui.online_results) - 1))
-                    )
-                    try:
-                        item.in_library = True
-                    except Exception:
-                        pass
                     _refresh_online_in_library_flags(context, ui)
-                    _set_status(context, f"Imported {item.name}", -1)
-                    self.report({"INFO"}, f"Imported {item.name}")
+                    failed = import_failure_message(result)
+                    if failed:
+                        _set_status(context, failed)
+                        _safe_report(self, {"ERROR"}, failed)
+                        return
+                    # Keep outline on the online asset that was just imported
+                    _reselect_online_asset(ui, asset_key)
+                    msg = f"Imported {item.name}"
+                    if holder["note"]:
+                        msg += f" ({holder['note']})"
+                    _set_status(context, msg, -1)
+                    _safe_report(self, {"INFO"}, msg)
                 except Exception as exc:  # noqa: BLE001
-                    _set_status(context, str(exc))
-                    _report_error(self, exc)
+                    msg = friendly_error(exc)
+                    _set_status(context, msg)
+                    _safe_report(self, {"ERROR"}, msg)
 
             tasks_queue.add_task(done)
 
@@ -3002,6 +3085,8 @@ class UAL_OT_download_and_install_update(bpy.types.Operator):
                 "Run Check for Updates first when a newer version is published.",
             )
             return {"CANCELLED"}
+        from .. import entitlement_client
+
         artifact_url = str(result.get("artifact_url") or "").strip()
         cfg = preferences.prefs_to_config()
         prefs = preferences._get_prefs()
@@ -3329,11 +3414,15 @@ class UAL_OT_import_drop_path(bpy.types.Operator):
             return {"CANCELLED"}
         cfg = _cfg()
         try:
-            import_routing.perform_typed_import(
+            result = import_routing.perform_typed_import(
                 self.filepath, asset_type=self.asset_type or None, cfg=cfg
             )
         except Exception as exc:  # noqa: BLE001
             _report_error(self, exc)
+            return {"CANCELLED"}
+        failed = import_failure_message(result)
+        if failed:
+            self.report({"ERROR"}, failed)
             return {"CANCELLED"}
         return {"FINISHED"}
 
@@ -3598,7 +3687,8 @@ def reset_assets_view_scroll(context=None) -> None:
         ui = _ui(context or bpy.context)
         ui.assets_view_scroll = 0
     except Exception:
-        pass
+        return
+    _attach_visible_library_thumbs(ui, 0, 40)  # top rows may have left the LRU
 
 
 def nudge_assets_view_scroll(context, direction: str) -> bool:
@@ -3631,6 +3721,7 @@ def nudge_assets_view_scroll(context, direction: str) -> bool:
     if nxt == start:
         return False
     ui.assets_view_scroll = int(nxt)
+    _attach_visible_library_thumbs(ui, nxt, int(vp.count), step)
     hover_preview.on_assets_viewport_scrolled(context, new_offset=int(nxt))
     _tag_redraw_all()
     return True
@@ -3705,13 +3796,17 @@ class UAL_OT_nudge_selection(bpy.types.Operator):
         region, _mx, _my = hover_preview._find_ui_under_mouse(context)
         if region is None:
             return {"PASS_THROUGH"}
+        # Other sidebar tabs (Item / Tool / View…) keep Blender's own arrow keys
+        tab = str(getattr(region, "active_panel_category", "") or "").strip()
+        if tab and tab != "UAL":
+            return {"PASS_THROUGH"}
 
         ui = _ui(context)
         online = ui.scope == "online"
         items = ui.online_results if online else ui.assets
         n = len(items)
         if n <= 0:
-            return {"CANCELLED"}
+            return {"PASS_THROUGH"}
 
         idx = int(ui.online_selected_index if online else ui.selected_index)
         mode = (
@@ -3796,6 +3891,7 @@ def ensure_assets_view_shows_index(
     if nxt == start:
         return
     ui.assets_view_scroll = int(nxt)
+    _attach_visible_library_thumbs(ui, nxt, int(vp.count), cols)
     hover_preview.on_assets_viewport_scrolled(context, new_offset=int(nxt))
     _tag_redraw_all()
 

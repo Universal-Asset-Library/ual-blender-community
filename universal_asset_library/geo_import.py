@@ -11,6 +11,7 @@ from typing import List, Optional
 import bpy
 
 from . import online_identity
+from .drop_placement import UP, placement_matrix
 from .indexer import file_extension
 from .megascans_billboard import (
     filter_alive_objects,
@@ -25,6 +26,7 @@ from .mesh_resolve import resolve_mesh_file
 # Re-export pure helpers for callers that imported them from geo_import.
 __all__ = [
     "filter_alive_objects",
+    "footprint_radius",
     "import_hdri",
     "import_mesh",
     "is_megascans_billboard_material_name",
@@ -87,19 +89,15 @@ def import_mesh(path: str, *, scale: float = 1.0) -> List[bpy.types.Object]:
 
 
 def maybe_apply_fab_scale(path: str, objects: List[bpy.types.Object], cfg: dict) -> None:
-    if not online_identity.is_fab_or_megascans_asset(path, cfg):
+    """Optional ×0.01 for Fab files whose stored units are wrong.
+
+    Blender's FBX / glTF / USD importers already convert to metres, so the default
+    (``auto``) leaves the size alone.
+    """
+    if str((cfg.get("import") or {}).get("fab_unit_scale_mode") or "auto").lower() != "force_cm":
         return
-    mode = str((cfg.get("import") or {}).get("fab_unit_scale_mode") or "cm_to_m").lower()
-    if mode == "off":
-        return
-    if mode == "auto":
-        # Quixel glTF is already meters; FBX/USD are typically centimeters.
-        ext = file_extension(path)
-        if ext in {".glb", ".gltf"}:
-            return
-    # cm_to_m and auto (non-glTF)
-    for obj in filter_alive_objects(objects):
-        obj.scale = (obj.scale[0] * 0.01, obj.scale[1] * 0.01, obj.scale[2] * 0.01)
+    if online_identity.is_fab_or_megascans_asset(path, cfg):
+        _scale_group(objects, 0.01)
 
 
 def strip_billboard_lods(
@@ -165,41 +163,67 @@ def strip_billboard_lods(
     return survivors
 
 
+def _update_view_layer() -> None:
+    """Refresh ``matrix_world``: Blender leaves it stale after loc/rot/scale edits."""
+    try:
+        bpy.context.view_layer.update()
+    except Exception:
+        pass
+
+
+def _transform_group(objects: List[bpy.types.Object], matrix) -> None:
+    """Apply one world matrix to the whole import (roots only — children follow)."""
+    from mathutils import Matrix
+
+    matrix = Matrix(matrix)
+    _update_view_layer()
+    # Read every matrix first: writing one root must not disturb the next
+    moved = [(root, matrix @ root.matrix_world) for root in _import_roots(objects)]
+    for root, world in moved:
+        root.matrix_world = world
+    _update_view_layer()
+
+
+def _scale_group(objects: List[bpy.types.Object], factor: float) -> None:
+    objects = filter_alive_objects(objects)
+    if objects and factor > 0.0 and abs(factor - 1.0) > 1e-9:
+        origin = (0.0, 0.0, 0.0)
+        _transform_group(objects, placement_matrix(origin, origin, scale=factor))
+
+
+def _group_size(objects: List[bpy.types.Object]):
+    """World-space ``(x, y, z)`` size of the whole import, or ``None``."""
+    _update_view_layer()
+    corners = world_bbox_corners(objects)
+    if not corners:
+        return None
+    return tuple(max(v[i] for v in corners) - min(v[i] for v in corners) for i in range(3))
+
+
 def apply_import_transforms(objects: List[bpy.types.Object], cfg: dict) -> None:
-    """Optional normalize-scale / match-size / unit-scale / pivot-to-base."""
+    """Optional unit-scale / normalize / match-size / pivot-to-base.
+
+    Sizes are for the asset as a whole, so multi-part assets keep their proportions.
+    """
     imp = cfg.get("import") or {}
     objects = filter_alive_objects(objects)
-    unit = float(imp.get("unit_scale") or 1.0)
-    if abs(unit - 1.0) > 1e-9:
-        for obj in objects:
-            obj.scale = (obj.scale[0] * unit, obj.scale[1] * unit, obj.scale[2] * unit)
-    if imp.get("normalize_scale"):
-        for obj in objects:
-            if obj.type != "MESH" or obj.data is None:
-                continue
-            dims = obj.dimensions
-            longest = max(float(dims[0]), float(dims[1]), float(dims[2]), 1e-6)
-            factor = 1.0 / longest
-            obj.scale = (obj.scale[0] * factor, obj.scale[1] * factor, obj.scale[2] * factor)
+    _scale_group(objects, float(imp.get("unit_scale") or 1.0))
+    target = 0.0
     if imp.get("match_size_on_import"):
         target = max(0.01, float(imp.get("match_size_target") or 1.0))
-        for obj in objects:
-            if obj.type != "MESH" or obj.data is None:
-                continue
-            dims = obj.dimensions
-            longest = max(float(dims[0]), float(dims[1]), float(dims[2]), 1e-6)
-            factor = target / longest
-            obj.scale = (obj.scale[0] * factor, obj.scale[1] * factor, obj.scale[2] * factor)
+    elif imp.get("normalize_scale"):
+        target = 1.0
+    if target:
+        size = _group_size(objects)
+        if size and max(size) > 1e-6:
+            _scale_group(objects, target / max(size))
     # Legacy pref: snap floor to Z=0 without XY centering (full origin placement is separate)
     if imp.get("pivot_to_base") and not imp.get("place_at_world_origin", True):
-        for obj in objects:
-            if obj.type != "MESH":
-                continue
-            bbox = [obj.matrix_world @ v.co for v in obj.data.vertices] if obj.data and obj.data.vertices else []
-            if not bbox:
-                continue
-            min_z = min(v.z for v in bbox)
-            obj.location.z -= min_z
+        _update_view_layer()
+        corners = world_bbox_corners(objects)
+        if corners:
+            lowest = min(v[2] for v in corners)
+            _transform_group(objects, placement_matrix((0.0, 0.0, lowest), (0.0, 0.0, 0.0)))
 
 
 def _import_roots(objects: List[bpy.types.Object]) -> List[bpy.types.Object]:
@@ -255,35 +279,31 @@ def placement_anchor(objects: List[bpy.types.Object], *, snap_base: bool = True)
     return roots[0].matrix_world.translation.copy()
 
 
+def footprint_radius(objects: List[bpy.types.Object]) -> float:
+    """Half of the asset's widest horizontal side (0 when it has no meshes)."""
+    size = _group_size(objects)
+    return max(size[0], size[1]) * 0.5 if size else 0.0
+
+
 def place_objects_at(
     objects: List[bpy.types.Object],
     location=(0.0, 0.0, 0.0),
     *,
     snap_base: bool = True,
+    normal=UP,
+    spin: float = 0.0,
 ) -> None:
     """Move the imported group so its anchor lands at ``location`` (world space).
 
-    Default snap_base=True puts the lowest point on the target Z (sits on the
-    ground plane at world origin for Import / Download & Import).
+    Default snap_base=True puts the lowest point on the target (sits on the ground).
+    ``normal`` tilts the asset to stand on a slope or wall; ``spin`` turns it.
     """
-    from mathutils import Vector
-
     objects = filter_alive_objects(objects)
     if not objects:
         return
-    target = Vector(location)
+    _update_view_layer()
     anchor = placement_anchor(objects, snap_base=snap_base)
-    delta = target - anchor
-    if abs(delta.x) < 1e-9 and abs(delta.y) < 1e-9 and abs(delta.z) < 1e-9:
-        return
-    for root in _import_roots(objects):
-        try:
-            root.matrix_world.translation = root.matrix_world.translation + delta
-        except Exception:
-            try:
-                root.location = root.location + delta
-            except Exception:
-                pass
+    _transform_group(objects, placement_matrix(tuple(anchor), tuple(location), normal, spin))
 
 
 def place_at_world_origin(objects: List[bpy.types.Object], *, snap_base: bool = True) -> None:

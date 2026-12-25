@@ -40,6 +40,7 @@ from ..hover_hit import (
     apply_scroll_delta,
     calibrate_origin_from_click,
     layout_signature,
+    point_near_grid,
     should_ignore_hover_retarget,
 )
 from ..hover_preview_data import (
@@ -88,6 +89,10 @@ _hover_arm_xy: Tuple[float, float] = (-1.0, -1.0)
 # Last time Assets panel called note_assets_layout (stale = panel hidden/collapsed)
 _layout_drawn_mono = 0.0
 _LAYOUT_FRESH_S = 0.4
+# Blender does not redraw a panel under a resting cursor, so "not drawn lately" is
+# normal. Ask for one redraw; only a panel that ignores it is hidden / collapsed.
+_layout_probe_mono = 0.0
+_LAYOUT_PROBE_S = 0.25
 # Accumulate TRACKPADPAN so one swipe does not jump many rows
 _trackpad_pan_acc = 0
 _TRACKPAD_ROW_PX = 28
@@ -345,7 +350,7 @@ def _card_chrome_px(context) -> float:
 def _download_chrome_active(ui) -> bool:
     return bool(
         getattr(ui, "download_active", False)
-        and int(getattr(ui, "status_progress", -1) or -1) >= 0
+        and int(getattr(ui, "status_progress", -1)) >= 0
     )
 
 
@@ -474,6 +479,36 @@ def assets_layout_is_fresh() -> bool:
     if not _grid_hit:
         return False
     return (time.monotonic() - _layout_drawn_mono) <= _LAYOUT_FRESH_S
+
+
+def _assets_layout_is_live(region) -> bool:
+    """True while the Assets grid in ``region`` is still what the user sees.
+
+    A stale layout keeps its geometry (and the open preview) while one redraw is
+    requested. Clearing right away made the preview blink on every small move
+    after the cursor had rested for ``_LAYOUT_FRESH_S``.
+    """
+    global _layout_probe_mono
+    if not _grid_hit or region is None:
+        return False
+    tab = str(getattr(region, "active_panel_category", "") or "").strip()
+    if tab and tab != "UAL":
+        return False
+    if assets_layout_is_fresh():
+        return True
+    now = time.monotonic()
+    if _layout_probe_mono <= _layout_drawn_mono:
+        _layout_probe_mono = now
+        try:
+            region.tag_redraw()
+        except Exception as exc:
+            _hover_debug("layout_probe", exc)
+        return True
+    return (now - _layout_probe_mono) <= _LAYOUT_PROBE_S
+
+
+def _cursor_on_grid(region, mx: float, my: float) -> bool:
+    return point_near_grid(mx, my, _grid_hit, scroll_now=_region_scroll_y(region))
 
 
 def assets_grid_hit_snapshot() -> dict:
@@ -667,6 +702,23 @@ def calibrate_from_select(context, index: int, *, online: bool) -> None:
 _cursor_x = -1
 _cursor_y = -1
 _cursor_valid = False
+_cursor_window_ptr = 0
+
+
+def _remember_cursor_window(context) -> None:
+    global _cursor_window_ptr
+    try:
+        _cursor_window_ptr = int(context.window.as_pointer())
+    except Exception:
+        _cursor_window_ptr = 0
+
+
+def cursor_is_in_window(context) -> bool:
+    """False only when another Blender window owns the cursor."""
+    try:
+        return not _cursor_window_ptr or int(context.window.as_pointer()) == _cursor_window_ptr
+    except Exception:
+        return True
 
 
 def _remember_cursor_from_event(event) -> None:
@@ -741,7 +793,7 @@ def _apply_hover_index(index: int, online: bool, *, leave_panel: bool = False) -
     so we do not flash multiple tooltips.
 
     ``index < 0`` is sticky unless ``leave_panel``: gaps between tiles must not
-    clear an armed tooltip. Only leaving the N-panel UI region clears.
+    clear an armed tooltip. Leaving the grid or the N-panel UI region clears.
 
     Once a tooltip is already open, moving onto a **different** tile swaps the
     preview immediately (no second dwell) — fixes wrong-asset lag.
@@ -925,8 +977,8 @@ def hover_card_is_ready() -> bool:
         return False
     if _pinned:
         return True
-    if _select_hold_active:
-        return False
+    # Stays up while a name is pressed (hiding it blinked on every click); a real
+    # drag clears it in ``_select_drag_modal``.
     return bool(_hover_card_ready and (_hover_key or _hover_index >= 0))
 
 
@@ -1026,16 +1078,7 @@ def resolve_card_target(context) -> Tuple[int, bool]:
         ui = None
         scope, selected, online_selected = "library", 0, 0
     if int(_hover_index) >= 0 and (_hover_card_ready or _pinned):
-        if ui is not None and _hover_key:
-            if _hover_online:
-                found = selection_keys.index_for_online_key(
-                    ui.online_results, _hover_key
-                )
-            else:
-                found = selection_keys.index_for_library_key(ui.assets, _hover_key)
-            # Key is reorder-stable only when it still names this hovered cell.
-            if found >= 0 and found == int(_hover_index):
-                return int(found), bool(_hover_online)
+        # No key lookup: it scanned the whole library on every viewport redraw
         return int(_hover_index), bool(_hover_online)
     if ui is not None and _hover_key:
         if _hover_online:
@@ -1069,12 +1112,7 @@ def preview_status_label(context) -> str:
         ui = preferences.get_wm_ui(context)
         if ui is not None:
             sel = int(
-                getattr(
-                    ui,
-                    "online_selected_index" if online else "selected_index",
-                    -1,
-                )
-                or -1
+                getattr(ui, "online_selected_index" if online else "selected_index", -1)
             )
             if int(idx) == sel and sel >= 0:
                 return "Selected · Esc to close"
@@ -1130,7 +1168,7 @@ def on_mouse_move_redraw(context) -> None:
     if not _NPANEL_POINTER_HOVER:
         return
     xy = (_cursor_x, _cursor_y)
-    if not assets_layout_is_fresh():
+    if not _assets_layout_is_live(region):
         if xy != _last_poll_xy and _hover_index >= 0 and not _pinned:
             clear_hover_target()
             cancel_scheduled()
@@ -1147,7 +1185,8 @@ def on_mouse_move_redraw(context) -> None:
         return
     _last_poll_xy = xy
     index, online = _tile_index_under_mouse(context, region, mx, my)
-    _apply_hover_index(index, online)
+    off_grid = index < 0 and not _cursor_on_grid(region, mx, my)
+    _apply_hover_index(index, online, leave_panel=off_grid)
 
 
 def handle_tracker_event(context, event) -> set:
@@ -1156,6 +1195,7 @@ def handle_tracker_event(context, event) -> set:
     global _trackpad_pan_acc
 
     _remember_cursor_from_event(event)
+    _remember_cursor_window(context)
 
     if _drag_modal_active or _asset_bar_active():
         _capturing_click = False
@@ -1174,9 +1214,10 @@ def handle_tracker_event(context, event) -> set:
     if (wheel_up or wheel_down) and event.value == "PRESS":
         # Height-capped Assets window: eat the wheel so Blender does not
         # scroll the whole N-panel (Search / toolbar would slide off).
-        if assets_layout_is_fresh():
-            region, _mx, _my = _find_ui_under_mouse(context)
-            if region is not None:
+        # Off the grid (toolbar, other panels) the wheel scrolls the sidebar as usual.
+        region, mx, my = _find_ui_under_mouse(context)
+        if region is not None and _assets_layout_is_live(region):
+            if _cursor_on_grid(region, mx, my):
                 from .operators import assets_viewport_is_windowed, nudge_assets_view_scroll
 
                 direction = "UP" if wheel_up else "DOWN"
@@ -1187,9 +1228,9 @@ def handle_tracker_event(context, event) -> set:
 
     if event.type == "TRACKPADPAN":
         # Precision touchpads send TRACKPADPAN, not WHEEL* — same steal as wheel.
-        if assets_layout_is_fresh():
-            region, _mx, _my = _find_ui_under_mouse(context)
-            if region is not None:
+        region, mx, my = _find_ui_under_mouse(context)
+        if region is not None and _assets_layout_is_live(region):
+            if _cursor_on_grid(region, mx, my):
                 from .operators import assets_viewport_is_windowed, nudge_assets_view_scroll
 
                 if assets_viewport_is_windowed(context):
@@ -1235,6 +1276,10 @@ class UAL_OT_hover_mouse_track(bpy.types.Operator):
 
     def execute(self, context):
         return self.invoke(context, None)
+
+    def cancel(self, context):
+        # File > Open / window close ends the modal: let the watchdog start a new one
+        UAL_OT_hover_mouse_track._running = False
 
 
 def schedule_hover_preview(*, force: bool = False) -> None:
@@ -1302,7 +1347,7 @@ def draw_inline_hover_card(layout, context) -> bool:
 def reset_hover_state() -> None:
     global _last_token, _select_hold_active, _drag_modal_active, _suppress_selection_hover
     global _hover_card_ready, _capturing_click
-    global _layout_drawn_mono
+    global _layout_drawn_mono, _layout_probe_mono
     cancel_scheduled()
     set_pinned(False)
     clear_hover_target()
@@ -1313,6 +1358,7 @@ def reset_hover_state() -> None:
     _hover_card_ready = False
     _capturing_click = False
     _layout_drawn_mono = 0.0
+    _layout_probe_mono = 0.0
     _discover_cache.clear()
     _preview_resolve_cache.clear()
     _grid_hit.clear()
@@ -1407,15 +1453,10 @@ def resolve_current_preview(context) -> Optional[dict]:
         except Exception as exc:
             _hover_debug("preview_auth_gate", exc)
             auth_gated = False
-        icon_value = int(getattr(item, "preview_icon_id", 0) or 0)
         resolved_thumb = ""
         try:
             thumb_path = getattr(item, "thumb_path", "") or ""
             resolved_thumb = thumb_path
-            if thumb_path:
-                big = thumbnails.icon_id_for_file(thumb_path, kind="hover")
-                if big:
-                    icon_value = big
             # Prefer a better on-disk preview (per-asset package only — never
             # the shared thumbs/ pool, which made big previews look random).
             try:
@@ -1443,18 +1484,13 @@ def resolve_current_preview(context) -> Optional[dict]:
                 upgrade_roots=upgrade_roots,
                 discover_fn=thumbnails.discover_preview_image,
             ):
-                big = thumbnails.icon_id_for_file(discovered, kind="hover")
-                if big:
-                    icon_value = big
+                if discovered and os.path.isfile(discovered):
                     resolved_thumb = discovered
                     break
-            if not icon_value:
-                icon_value = thumbnails.placeholder_icon_id()
         except Exception as exc:
             _hover_debug("preview_online_resolve", exc)
         result = {
             "name": item.name,
-            "icon_value": icon_value,
             "type_icon": icon_for_type(item.asset_type),
             "details": details,
             "index": idx,
@@ -1491,7 +1527,6 @@ def resolve_current_preview(context) -> Optional[dict]:
         file_size_label=size_label,
         source_id=getattr(item, "source_id", "") or "",
     )
-    icon_value = int(getattr(item, "preview_icon_id", 0) or 0)
     resolved_thumb = ""
     try:
         item_thumb = (getattr(item, "thumb_path", "") or "").strip()
@@ -1500,17 +1535,10 @@ def resolve_current_preview(context) -> Optional[dict]:
             item_thumb_path=item_thumb,
             discovered=discovered,
         )
-        if resolved_thumb:
-            big = thumbnails.icon_id_for_file(resolved_thumb, kind="hover")
-            if big:
-                icon_value = big
-        if not icon_value:
-            icon_value = thumbnails.placeholder_icon_id()
     except Exception as exc:
         _hover_debug("preview_library_resolve", exc)
     result = {
         "name": item.name or item.path,
-        "icon_value": icon_value,
         "type_icon": icon_for_type(item.asset_type),
         "details": details,
         "index": idx,
@@ -1623,7 +1651,7 @@ def _start_track_timer() -> None:
     if _track_timer is not None and bpy.app.timers.is_registered(_track_timer):
         return
     _track_timer = _tick
-    bpy.app.timers.register(_tick, first_interval=0.5)
+    bpy.app.timers.register(_tick, first_interval=0.5, persistent=True)
 
 
 _CLASSES = (

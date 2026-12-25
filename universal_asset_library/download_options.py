@@ -163,7 +163,7 @@ def source_resolution_help(source_id: str) -> str:
     }.get(sid, "")
 
 
-def _norm_res(value: str) -> str:
+def normalize_resolution(value: str) -> str:
     text = (value or "").strip().lower().replace(" ", "")
     if text in ("original", "source", "max", "auto"):
         return text
@@ -174,7 +174,7 @@ def _norm_res(value: str) -> str:
 
 
 def _is_original_pref(preferred: Optional[str]) -> bool:
-    return _norm_res(preferred or "") in ("original", "source", "max")
+    return normalize_resolution(preferred or "") in ("original", "source", "max")
 
 
 def pick_highest_resolution(available: Sequence[str]) -> Optional[str]:
@@ -184,7 +184,7 @@ def pick_highest_resolution(available: Sequence[str]) -> Optional[str]:
     numeric = []
     for raw in items:
         try:
-            numeric.append((int(_norm_res(raw)), raw))
+            numeric.append((int(normalize_resolution(raw)), raw))
         except ValueError:
             continue
     if numeric:
@@ -206,8 +206,8 @@ def pick_resolution(
         return None
     if not preferred or _is_original_pref(preferred):
         return pick_highest_resolution(items) if _is_original_pref(preferred) else items[0]
-    pref = _norm_res(preferred)
-    norms = [(_norm_res(r), r) for r in items]
+    pref = normalize_resolution(preferred)
+    norms = [(normalize_resolution(r), r) for r in items]
     for norm, raw in norms:
         if norm == pref:
             return raw
@@ -255,7 +255,7 @@ def pick_fab_quality(
         return pool[0]
     # Pixel / Nk → quality (max-tier intent)
     try:
-        pref_n = int(_norm_res(preferred))
+        pref_n = int(normalize_resolution(preferred))
     except ValueError:
         for code in ("high", "mid", "low", "raw"):
             if code in pool:
@@ -469,6 +469,12 @@ def preferred_format_from_ui(ui: Any, formats: Sequence[str]) -> Optional[str]:
         if not pool or pick in pool or pick.lower() in pool_l:
             return pick
     return pool[0] if pool else None
+
+
+def format_is_auto(ui: Any) -> bool:
+    """True when the user left Format on Auto (any saved format may be reused)."""
+    pick = str(getattr(ui, "online_dl_format", "") or "").strip().upper()
+    return pick in ("AUTO", "DEFAULT", "")
 
 
 # Guard against EnumProperty update → seed → format assign → update recursion

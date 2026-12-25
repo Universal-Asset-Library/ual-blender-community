@@ -228,6 +228,41 @@ def absolute_tile_index(
     return local + max(0, int(use.get("index_offset") or 0))
 
 
+def point_near_grid(
+    mx: float,
+    my: float,
+    hit: Optional[Dict],
+    *,
+    scroll_now: Optional[float] = None,
+    pad: float = 24.0,
+) -> bool:
+    """True while the cursor is on the tiles, in a gap, or just outside the block.
+
+    Gaps keep the open preview; the toolbar, search row and other panels do not.
+    """
+    if not hit or int(hit.get("count") or 0) <= 0:
+        return False
+    use = hit if scroll_now is None else (hit_dict_with_scroll(hit, scroll_now) or hit)
+    cols = max(1, int(use.get("cols") or 1))
+    rows = -(-int(use.get("count") or 0) // cols)
+    top = float(use.get("first_row_top") or 0.0)
+    bottom = top - rows * float(use.get("cell_h") or 0.0)
+    if not (bottom - pad <= my <= top + pad):
+        return False
+    if str(use.get("mode") or "grid") == "list":
+        return True
+    left = float(use.get("origin_x") or 0.0)
+    return left - pad <= mx <= left + cols * float(use.get("cell_w") or 0.0) + pad
+
+
+def fit_preview_size(
+    preferred: float, *, avail_w: float, avail_h: float, chrome_height: float
+) -> float:
+    """Preview side in px: the preference, shrunk only when the view is too small."""
+    room = min(float(avail_w), float(avail_h) - float(chrome_height))
+    return max(96.0, min(float(preferred), room))
+
+
 def tile_rect_in_region(
     index: int,
     *,

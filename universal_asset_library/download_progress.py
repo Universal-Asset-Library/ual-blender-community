@@ -18,12 +18,15 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 MAX_CONCURRENT_DOWNLOADS = 3
+# Chunks arrive every few ms; measuring over less than this reads far too slow
+_SPEED_WINDOW_S = 0.5
 
 
 @dataclass
 class DownloadTask:
     task_id: str
     name: str
+    key: str = ""  # source:asset — one download per asset at a time
     phase: str = "download"  # download | extract | save | import
     progress: float = 0.0  # 0–100
     done_bytes: int = 0
@@ -36,6 +39,7 @@ class DownloadTask:
     last_done_bytes: int = 0
     last_speed_at: float = field(default_factory=time.time)
     speed_bps: float = 0.0
+    downloads: bool = True  # False for restore jobs that start in "save"
 
 
 _LOCK = threading.Lock()
@@ -54,9 +58,19 @@ def active_download_count() -> int:
         return len(_TASKS)
 
 
-def start_task(name: str, *, phase: str = "download") -> str:
+def asset_key(source_id: str, asset_id: str) -> str:
+    return f"{source_id}:{asset_id}".lower()
+
+
+def is_downloading(key: str) -> bool:
+    """True while this asset is already on its way (both share one cache folder)."""
+    with _LOCK:
+        return bool(key) and any(t.key == key for t in _TASKS.values())
+
+
+def start_task(name: str, *, phase: str = "download", key: str = "") -> str:
     task_id = uuid.uuid4().hex[:12]
-    task = DownloadTask(task_id=task_id, name=name or "Download", phase=phase)
+    task = DownloadTask(task_id=task_id, name=name or "Download", key=key, phase=phase, downloads=phase == "download")
     with _LOCK:
         if len(_TASKS) >= MAX_CONCURRENT_DOWNLOADS:
             raise RuntimeError(
@@ -118,14 +132,15 @@ def update_bytes(task_id: str, done: int, total: int) -> None:
         now = time.time()
         done = max(0, int(done))
         total = max(0, int(total))
-        elapsed = max(0.05, now - task.last_speed_at)
+        elapsed = now - task.last_speed_at
         delta = done - task.last_done_bytes
-        if delta >= 0 and elapsed > 0:
+        if delta < 0:  # next file, or a retry from zero
+            task.last_done_bytes, task.last_speed_at = done, now
+        elif elapsed >= _SPEED_WINDOW_S:
             # EMA so the label doesn't jump wildly
             instant = float(delta) / elapsed
             task.speed_bps = (task.speed_bps * 0.6) + (instant * 0.4) if task.speed_bps else instant
-        task.last_done_bytes = done
-        task.last_speed_at = now
+            task.last_done_bytes, task.last_speed_at = done, now
         task.done_bytes = done
         task.total_bytes = total
         if total and total > 0:
@@ -154,6 +169,7 @@ def snapshot_tasks() -> List[dict]:
                 "name": t.name,
                 "phase": t.phase,
                 "progress": float(t.progress),
+                "downloads": t.downloads,
                 "done_bytes": t.done_bytes,
                 "total_bytes": t.total_bytes,
                 "cancel_requested": t.cancel_requested,
@@ -232,9 +248,29 @@ def task_bar_target_factor(task: dict, *, now: Optional[float] = None) -> Tuple[
     total = int(task.get("total_bytes") or 0)
     phase = str(task.get("phase") or "download")
     pct = float(task.get("progress") or 0.0)
+    if phase != "download" and task.get("downloads"):
+        return 1.0, False  # stay full while unpacking — do not run the bar twice
     if phase == "download" and total <= 0:
         return indeterminate_pulse_factor(now if now is not None else time.time()), True
     return max(0.0, min(1.0, pct / 100.0)), False
+
+
+def bar_text(task: dict) -> str:
+    """Short text inside the bar: what is happening and how much is left."""
+    phase = str(task.get("phase") or "download")
+    pct = int(float(task.get("progress") or 0))
+    if task.get("cancel_requested"):
+        return "Cancelling…"
+    if phase == "extract":
+        return f"Unpacking {pct}%"
+    if phase == "save":
+        return "Saving…" if task.get("downloads") else f"Restoring {pct}%"
+    if phase == "import":
+        return "Importing…"
+    done, total = int(task.get("done_bytes") or 0), int(task.get("total_bytes") or 0)
+    if total > 0:
+        return f"{pct}% · {format_bytes(done)} of {format_bytes(total)}"
+    return format_bytes(done) if done else "Starting…"
 
 
 def progress_label(task: dict) -> str:

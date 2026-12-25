@@ -107,7 +107,7 @@ class PolyHavenSource(AssetSource):
                     categories=cats,
                     tags=tags,
                     resolutions=["1k", "2k", "4k", "8k"],
-                    formats=["gltf", "hdr", "jpg", "png"] if atype != "mesh" else ["gltf", "fbx", "blend"],
+                    formats=["gltf", "hdr", "jpg", "png"] if atype != "mesh" else ["gltf"],
                 )
             )
         if q:

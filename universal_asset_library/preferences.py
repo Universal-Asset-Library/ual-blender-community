@@ -664,7 +664,7 @@ class UAL_AddonPreferences(AddonPreferences):
     )
     hover_preview_size: IntProperty(
         name="Hover Preview Size",
-        description="Floating preview image size in pixels (160–512)",
+        description="Floating preview image size in pixels (160–512). Shrinks to fit a small 3D View",
         default=320,
         min=160,
         max=512,
@@ -800,10 +800,27 @@ class UAL_AddonPreferences(AddonPreferences):
     place_at_world_origin: BoolProperty(
         name="Place at World Origin",
         description=(
-            "Meshes from Import, Download & Import, and Drop into Scene sit at "
-            "(0,0,0) with the base on the ground (always visible when the view "
-            "looks at the origin). Materials still assign to the Drop hit object. "
-            "Off = Drop meshes use the raycast / ground hit instead"
+            "Meshes from the Import and Download buttons sit at (0,0,0) with the "
+            "base on the ground. Dragging into the scene has its own setting below"
+        ),
+        default=True,
+        update=_sync_prefs_update,
+    )
+    drop_placement: EnumProperty(
+        name="Drop Meshes",
+        description="Where a mesh lands when you drag it into the 3D View",
+        items=(
+            ("surface", "Under the Cursor", "On the object, terrain or ground you point at"),
+            ("origin", "At World Origin", "Always at (0,0,0) with the base on the ground"),
+        ),
+        default="surface",
+        update=_sync_prefs_update,
+    )
+    drop_align_to_surface: BoolProperty(
+        name="Tilt to Match the Surface",
+        description=(
+            "Dropped meshes follow the slope of the terrain or wall. Off keeps them "
+            "upright. Hold Shift while dragging to switch for one drop"
         ),
         default=True,
         update=_sync_prefs_update,
@@ -882,13 +899,13 @@ class UAL_AddonPreferences(AddonPreferences):
     )
     fab_unit_scale_mode: EnumProperty(
         name="Fab Unit Scale",
-        description="cm→m for Quixel/Fab FBX/USD (Fab-gated only)",
+        description="Size of imported Fab / Megascans meshes",
+        # Numbers 1 and 2 belonged to removed modes — do not reuse them
         items=(
-            ("cm_to_m", "Always cm → m", "Force ×0.01 on Fab meshes"),
-            ("auto", "Auto (FBX/USD ×0.01)", "cm→m for FBX/USD; glTF stays meters"),
-            ("off", "Off", "No unit conversion"),
+            ("auto", "From the File", "Use the size stored in the file (recommended)", 0),
+            ("force_cm", "Shrink ×0.01", "Only if Fab meshes come in 100 times too big", 3),
         ),
-        default="cm_to_m",
+        default="auto",
         update=_sync_prefs_update,
     )
 
@@ -1598,7 +1615,7 @@ class UAL_AddonPreferences(AddonPreferences):
         hover.label(text="GPU hover preview", icon="HIDE_OFF")
         tip = hover.column(align=True)
         tip.scale_y = 0.85
-        tip.label(text="Large preview for the selected asset in the sidebar.")
+        tip.label(text="Large preview for the asset under the cursor in the sidebar.")
         try:
             from . import preferences_pro_ui
 
@@ -1633,6 +1650,10 @@ class UAL_AddonPreferences(AddonPreferences):
         place = layout.box()
         place.label(text="Placement & size", icon="EMPTY_ARROWS")
         place.prop(self, "place_at_world_origin")
+        place.prop(self, "drop_placement")
+        row = place.row()
+        row.enabled = self.drop_placement != "origin"
+        row.prop(self, "drop_align_to_surface")
         place.prop(self, "match_size_on_import")
         if self.match_size_on_import:
             place.prop(self, "match_size_target")
@@ -2372,12 +2393,14 @@ def prefs_to_config() -> dict:
     imp = cfg.setdefault("import", {})
     imp["apply_material_to_selected"] = bool(prefs.apply_material_to_selected)
     imp["strip_megascans_billboard_lods"] = bool(prefs.strip_megascans_billboard_lods)
-    imp["fab_unit_scale_mode"] = prefs.fab_unit_scale_mode or "cm_to_m"
+    imp["fab_unit_scale_mode"] = prefs.fab_unit_scale_mode or "auto"
     imp["normal_map_space"] = getattr(prefs, "normal_map_space", "OPENGL") or "OPENGL"
     imp["texture_naming_profile"] = getattr(prefs, "texture_naming_profile", "auto") or "auto"
     imp["normalize_scale"] = bool(getattr(prefs, "normalize_scale", False))
     imp["pivot_to_base"] = bool(getattr(prefs, "pivot_to_base", False))
     imp["place_at_world_origin"] = bool(getattr(prefs, "place_at_world_origin", True))
+    imp["drop_placement"] = getattr(prefs, "drop_placement", "surface") or "surface"
+    imp["drop_align_to_surface"] = bool(getattr(prefs, "drop_align_to_surface", True))
     imp["organize_into_collection"] = bool(
         getattr(prefs, "organize_into_collection", True)
     )

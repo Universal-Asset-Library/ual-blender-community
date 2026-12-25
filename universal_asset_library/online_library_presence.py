@@ -10,6 +10,7 @@ Green borders / list ticks use the same reuse rules as
 from __future__ import annotations
 
 import os
+from types import SimpleNamespace
 from typing import Any, Dict, Optional, Sequence, Set, Tuple
 
 from . import online_download
@@ -137,6 +138,7 @@ def item_would_reuse(
     format: str = "",
     package_index: Optional[Dict[str, Tuple[str, dict]]] = None,
     cache_ids: Optional[Set[str]] = None,
+    any_format: bool = False,
 ) -> bool:
     """True when ``find_reusable_online_asset`` would return a path."""
     sid = str(source_id or "").strip()
@@ -149,7 +151,7 @@ def item_would_reuse(
         if hit is not None:
             _path, manifest = hit
             if online_download.package_options_compatible(
-                manifest, resolution=resolution, format=format
+                manifest, resolution=resolution, format="" if any_format else format
             ):
                 return True
     # Name / cache path — same as import reuse (covers missing manifest asset_id)
@@ -161,6 +163,7 @@ def item_would_reuse(
         asset_type=asset_type or "mesh",
         resolution=resolution,
         format=format,
+        any_format=any_format,
     )
     if path:
         return True
@@ -189,6 +192,22 @@ def resolve_ui_download_options(ui: Any, cfg: Dict[str, Any], item: Any = None) 
     return str(preferred_res or ""), str(preferred_fmt or "")
 
 
+def _item_resolution(item: Any, source_id: str, preferred: str) -> str:
+    """Size this tile would download (``4096`` → Fab ``high``). Never uses the network."""
+    from .download_options import (
+        SOURCE_DOWNLOAD_CAPS,
+        resolve_download_resolution,
+        split_option_csv,
+    )
+
+    if source_id.lower() not in SOURCE_DOWNLOAD_CAPS:
+        return preferred
+    row = SimpleNamespace(
+        resolutions=split_option_csv(getattr(item, "resolutions", "") or "")
+    )
+    return str(resolve_download_resolution(source_id, row, preferred) or "")
+
+
 def refresh_online_result_in_library_flags(ui: Any, cfg: Optional[Dict[str, Any]] = None) -> int:
     """Set ``in_library`` on each ``ui.online_results`` row. Returns how many are True."""
     if ui is None:
@@ -214,10 +233,13 @@ def refresh_online_result_in_library_flags(ui: Any, cfg: Optional[Dict[str, Any]
     cache_ids = (
         index_cache_asset_ids(cfg, sid) if sid and not want_res and not want_fmt else set()
     )
+    from .download_options import format_is_auto
+
+    any_format = format_is_auto(ui)
     marked = 0
     for item in results:
         item_sid = str(getattr(item, "source_id", "") or sid).strip()
-        res, fmt = base_res, base_fmt
+        res, fmt = _item_resolution(item, item_sid, base_res), base_fmt
         # Rebuild index when source differs (rare mixed results)
         idx = package_index if item_sid == sid else index_source_packages(cfg, item_sid)
         ok = item_would_reuse(
@@ -230,6 +252,7 @@ def refresh_online_result_in_library_flags(ui: Any, cfg: Optional[Dict[str, Any]
             format=fmt,
             package_index=idx,
             cache_ids=cache_ids if item_sid == sid else None,
+            any_format=any_format,
         )
         try:
             item.in_library = bool(ok)

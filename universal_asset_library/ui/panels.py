@@ -304,16 +304,14 @@ def _draw_toolbar_online(layout, ui) -> bool:
     primary = show_primary_action_labels(width)
     extra = show_secondary_action_labels(width)
     row = layout.row(align=True)
-    if ui.download_active:
-        row.operator("ual.download_cancel", text="", icon=ACTION_ICONS["cancel"])
-    else:
-        dl = row.row(align=True)
-        dl.enabled = can_fetch
-        dl.operator(
-            "ual.online_download_import",
-            text=action_text("Download", show=primary),
-            icon=ACTION_ICONS["download"],
-        )
+    # Stays available: three downloads can run at once (cancel is in Downloads below)
+    dl = row.row(align=True)
+    dl.enabled = can_fetch
+    dl.operator(
+        "ual.online_download_import",
+        text=action_text("Download", show=primary),
+        icon=ACTION_ICONS["download"],
+    )
     drop = row.row(align=True)
     drop.enabled = can_fetch
     drop.operator(
@@ -391,8 +389,7 @@ def _draw_online_download_options(layout, ui) -> bool:
     )
     caps = source_download_caps(source_id)
     labeled = show_download_option_labels(region_width())
-    box = layout.box()
-    opts = box.row(align=True)
+    opts = layout.row(align=True)
 
     size_label = size_ui_label(source_id)
     if show_resolution_ui(source_id, resolutions):
@@ -1008,21 +1005,18 @@ class UAL_PT_downloads_v020(bpy.types.Panel):
             row.label(text=str(task.get("name") or "Download"), icon=ACTION_ICONS["download"])
             op = row.operator("ual.download_cancel", text="", icon=ACTION_ICONS["cancel"])
             op.task_id = str(task.get("task_id") or ui.download_task_id or "")
-            prog = float(task.get("progress") or 0)
-            if i == 0:
-                factor = float(getattr(ui, "status_progress_display", 0.0) or 0.0)
-                if factor <= 0.0:
-                    factor = max(0.0, min(prog / 100.0, 1.0))
-            else:
-                factor = max(0.0, min(prog / 100.0, 1.0))
+            factor = download_progress.task_bar_target_factor(task)[0]
+            if i == 0:  # the first bar is smoothed
+                factor = float(getattr(ui, "status_progress_display", 0.0) or 0.0) or factor
+            text = download_progress.bar_text(task)
             if hasattr(box, "progress"):
                 box.progress(
                     factor=max(0.0, min(factor, 1.0)),
                     type="BAR",
-                    text=f"{int(round(factor * 100.0))}%",
+                    text=text,
                 )
             else:
-                box.label(text=f"{int(prog)}%")
+                box.label(text=text)
             from .layout_breakpoints import region_width, show_download_speed
 
             if show_download_speed(region_width(context)):
