@@ -102,8 +102,6 @@ DEFAULTS: Dict[str, Any] = {
             "lazytextures",
             "threedscans",
             "pbrpx",
-            "polypizza",
-            "sketchfab",
             "fab",
         ],
         "sketchfab_token": "",
@@ -138,7 +136,6 @@ DEFAULTS: Dict[str, Any] = {
         "apply_material_to_selected": True,
         "material_import_automap": True,
         "material_blend_max_distance": 1.0,
-        "material_blend_min_distance": 1.0,
         "material_blend_live_noise_scale": 1.0,
         "material_blend_live_noise_amount": 1.0,
         "material_blend_blend_normals": True,
@@ -151,7 +148,14 @@ DEFAULTS: Dict[str, Any] = {
         "place_at_world_origin": True,
         "drop_placement": "surface",
         "drop_align_to_surface": True,
+        "drop_settle": False,
+        "scatter_random_size": True,
+        "scatter_random_rotation": True,
+        "scatter_size_variation": 0.35,
         "organize_into_collection": True,
+        "group_in_ual_collection": True,
+        "color_collections": True,
+        "material_on_all_copies": False,
         "unit_scale": 1.0,
         "match_size_on_import": False,
         "match_size_target": 1.0,
@@ -164,6 +168,65 @@ DEFAULTS: Dict[str, Any] = {
         "user_id": "",
         "addon_key": "",
     },
+}
+
+
+# settings.json section -> {key: preference}. Restored when Blender has no value of its own.
+SAVED_PREFS = {
+    "online": {
+        key: key
+        for key in (
+            "copy_to_library",
+            "keep_cache",
+            "index_downloads",
+            "auto_search_on_open",
+            "auto_open_asset_bar_on_search",
+            "default_download_resolution",
+        )
+    },
+    "import": {
+        key: key
+        for key in (
+            "apply_material_to_selected",
+            "material_import_automap",
+            "material_on_all_copies",
+            "material_blend_max_distance",
+            "material_blend_live_noise_scale",
+            "material_blend_live_noise_amount",
+            "material_blend_blend_normals",
+            "strip_megascans_billboard_lods",
+            "fab_unit_scale_mode",
+            "normal_map_space",
+            "texture_naming_profile",
+            "normalize_scale",
+            "pivot_to_base",
+            "place_at_world_origin",
+            "drop_placement",
+            "drop_align_to_surface",
+            "drop_settle",
+            "scatter_random_size",
+            "scatter_random_rotation",
+            "scatter_size_variation",
+            "organize_into_collection",
+            "group_in_ual_collection",
+            "color_collections",
+            "unit_scale",
+            "match_size_on_import",
+            "match_size_target",
+        )
+    },
+    "ui": {
+        key: key
+        for key in (
+            "thumb_size",
+            "hover_preview_enabled",
+            "hover_preview_size",
+            "hover_preview_delay_ms",
+            "hover_preview_pin_enabled",
+            "hide_asset_bar_when_ual_sidebar",
+        )
+    },
+    "releases": {"channel": "release_channel", "notify": "notify_updates"},
 }
 
 
@@ -223,6 +286,8 @@ def coerce_config(raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     ui["hover_preview_pin_enabled"] = bool(ui.get("hover_preview_pin_enabled", True))
     ui["onboarding_banner_dismissed"] = bool(ui.get("onboarding_banner_dismissed", False))
     ui["changelog_seen_version"] = str(ui.get("changelog_seen_version") or "")
+    ui["update_skipped_version"] = str(ui.get("update_skipped_version") or "")
+    ui["update_prompted"] = str(ui.get("update_prompted") or "")
     ui.pop("show_names_in_grid", None)  # legacy — select bar already shows names
     ui["hide_asset_bar_when_ual_sidebar"] = bool(
         ui.get("hide_asset_bar_when_ual_sidebar", True)
@@ -239,7 +304,7 @@ def coerce_config(raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     online["auto_search_on_open"] = bool(online.get("auto_search_on_open", False))
     online["auto_open_asset_bar_on_search"] = bool(online.get("auto_open_asset_bar_on_search", False))
     enabled = online.get("enabled_sources")
-    if not isinstance(enabled, list) or not enabled:
+    if not isinstance(enabled, list):
         online["enabled_sources"] = list(DEFAULTS["online"]["enabled_sources"])
     else:
         online["enabled_sources"] = [str(s) for s in enabled if s]
@@ -266,28 +331,23 @@ def coerce_config(raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     imp["material_import_automap"] = bool(imp.get("material_import_automap", True))
     try:
         imp["material_blend_max_distance"] = max(
-            0.0, min(float(imp.get("material_blend_max_distance") or 1.0), 100.0)
+            0.0, min(float(imp.get("material_blend_max_distance", 1.0)), 100.0)
         )
     except (TypeError, ValueError):
         imp["material_blend_max_distance"] = 1.0
-    try:
-        imp["material_blend_min_distance"] = max(
-            0.0, min(float(imp.get("material_blend_min_distance") or 1.0), 100.0)
-        )
-    except (TypeError, ValueError):
-        imp["material_blend_min_distance"] = 1.0
+    imp.pop("material_blend_min_distance", None)  # never had an effect
     # Drop legacy Sets GN live strength/spread keys if present
     imp.pop("material_blend_live_strength", None)
     imp.pop("material_blend_live_spread", None)
     try:
         imp["material_blend_live_noise_scale"] = max(
-            0.0, float(imp.get("material_blend_live_noise_scale") or 1.0)
+            0.0, float(imp.get("material_blend_live_noise_scale", 1.0))
         )
     except (TypeError, ValueError):
         imp["material_blend_live_noise_scale"] = 1.0
     try:
         imp["material_blend_live_noise_amount"] = max(
-            0.0, min(float(imp.get("material_blend_live_noise_amount") or 1.0), 2.0)
+            0.0, min(float(imp.get("material_blend_live_noise_amount", 1.0)), 2.0)
         )
     except (TypeError, ValueError):
         imp["material_blend_live_noise_amount"] = 1.0
@@ -300,7 +360,17 @@ def coerce_config(raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     drop = str(imp.get("drop_placement") or "surface").lower()
     imp["drop_placement"] = "origin" if drop == "origin" else "surface"
     imp["drop_align_to_surface"] = bool(imp.get("drop_align_to_surface", True))
-    imp["organize_into_collection"] = bool(imp.get("organize_into_collection", True))
+    imp["drop_settle"] = bool(imp.get("drop_settle", False))
+    imp["scatter_random_size"] = bool(imp.get("scatter_random_size", True))
+    imp["scatter_random_rotation"] = bool(imp.get("scatter_random_rotation", True))
+    try:
+        vary = float(imp.get("scatter_size_variation", 0.35))
+    except (TypeError, ValueError):
+        vary = 0.35
+    imp["scatter_size_variation"] = max(0.0, min(vary, 0.9))
+    for key in ("organize_into_collection", "group_in_ual_collection", "color_collections"):
+        imp[key] = bool(imp.get(key, True))
+    imp["material_on_all_copies"] = bool(imp.get("material_on_all_copies", False))
     imp["match_size_on_import"] = bool(imp.get("match_size_on_import", False))
     try:
         imp["unit_scale"] = max(0.001, min(float(imp.get("unit_scale") or 1.0), 1000.0))
@@ -336,6 +406,7 @@ def coerce_config(raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     )
     channel = str(releases.get("channel") or "stable").strip().lower()
     releases["channel"] = channel if channel in ("stable", "beta") else "stable"
+    releases["notify"] = bool(releases.get("notify", True))
     account = cfg.setdefault("account", {})
     if not isinstance(account, dict):
         account = {}
@@ -375,6 +446,51 @@ def _finalize_loaded_config(cfg: Dict[str, Any], base_dir: Optional[str]) -> Dic
     if migrated:
         save_config(cfg, base_dir)
     return cfg
+
+
+def read_saved_settings(base_dir: str) -> Optional[Dict[str, Any]]:
+    """The user's settings.json as written, or None. Never creates or repairs a file."""
+    path = os.path.join(str(base_dir or ""), "config", CONFIG_FILENAME)
+    for candidate in (path, path + ".bak"):
+        try:
+            with open(candidate, "r", encoding="utf-8") as handle:
+                raw = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        if isinstance(raw, dict):
+            return raw
+    return None
+
+
+# The settings live in the cache folder, which follows the library to other drives.
+# This note in the default cache folder lets a clean install find them again.
+_CACHE_NOTE = "active_cache.json"
+_noted_cache_dir = ""
+
+
+def remember_cache_dir(cache_dir: str) -> None:
+    global _noted_cache_dir
+    if not cache_dir or cache_dir == _noted_cache_dir:
+        return
+    folder = os.path.join(paths.default_cache_dir(), "config")
+    try:
+        paths.ensure_dir(folder)
+        with open(os.path.join(folder, _CACHE_NOTE), "w", encoding="utf-8") as handle:
+            json.dump({"cache_dir": cache_dir}, handle)
+        _noted_cache_dir = cache_dir
+    except OSError:
+        pass
+
+
+def remembered_cache_dir() -> str:
+    """Cache folder used last, if its settings are still there; else ''."""
+    try:
+        note = os.path.join(paths.default_cache_dir(), "config", _CACHE_NOTE)
+        with open(note, "r", encoding="utf-8") as handle:
+            cache_dir = str(json.load(handle).get("cache_dir") or "")
+    except (OSError, ValueError, AttributeError):
+        return ""
+    return cache_dir if cache_dir and read_saved_settings(cache_dir) else ""
 
 
 def load_config(base_dir: Optional[str] = None) -> Dict[str, Any]:

@@ -140,6 +140,14 @@ def fit_surface(
     return tuple(c[k] + fitted[k] * sink for k in range(3)), fitted
 
 
+# Assets much taller than wide (trees, lamps, people) would fall over
+_TALL_RATIO = 1.5
+
+
+def is_tall(size: Sequence[float]) -> bool:
+    return float(size[2]) > _TALL_RATIO * max(float(size[0]), float(size[1]), 1e-9)
+
+
 def placement_matrix(
     anchor: Sequence[float],
     location: Sequence[float],
@@ -174,6 +182,7 @@ def placement_matrix(
 
 # Public API — never includes cursor writes
 __all__ = (
+    "is_tall",
     "UP",
     "facing_normal",
     "fit_surface",

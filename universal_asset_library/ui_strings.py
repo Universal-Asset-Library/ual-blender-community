@@ -17,8 +17,8 @@ from typing import Any, Dict, List, Optional, Tuple
 # Soft target for one label line in a ~180–220px sidebar
 _MAX_LABEL = 28
 
-ADDON_VERSION = "0.3.101"
-CHANGELOG_BLURB = "Drop on any surface"
+ADDON_VERSION = "0.3.102"
+CHANGELOG_BLURB = "Physics Drop, update button"
 SCOPE_MY_LIBRARY = "My Library"
 SCOPE_ONLINE = "Online Sources"
 PREFERENCES_TAB_PREVIEWS = "Previews"
@@ -498,6 +498,8 @@ def friendly_error(exc_or_text: Any) -> str:
         (("world node tree was not created",), "Couldn't set up World lighting for this HDRI."),
         (("download limit reached",), "Too many downloads at once (max 3). Wait or cancel one."),
         (("no downloadable", "download url is missing", "no download package", "no hdri download", "no mesh download", "no matching lazytextures download"), "This asset has no download for the selected size or format. Try another option."),
+        (("backup payload too large",), "This library is too big for one cloud backup. Use Save to File instead."),
+        (("revision conflict",), "Another computer saved a backup at the same time. Try again."),
         (("cache collides", "inside the library"), "Cache folder is inside the library. Health Check will move it to UAL CACHE."),
         (("cache must not equal", "can't be the same folder"), "Cache and library can't be the same folder."),
         (("cache_dir",), "Cache folder needs a fix. Run Health Check in Preferences."),

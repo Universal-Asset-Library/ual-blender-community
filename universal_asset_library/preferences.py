@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import os
+from contextlib import contextmanager
 
 import bpy
 from bpy.props import (
@@ -29,9 +30,6 @@ from . import paths
 # WindowManager pointer. Bump when PropertyGroup RNA props change so Blender
 # cannot keep a stale/incomplete group (e.g. missing ``online_results``).
 
-# Throttle Preferences Backup cloud-status prefetch (avoid HTTP every redraw).
-_BACKUP_CLOUD_PREFETCH_STARTED = False
-_BACKUP_CLOUD_PREFETCH_KEY = ""
 WM_UI_ATTR = "ual_pg5"
 _LEGACY_WM_UI_ATTRS = ("ual", "ual_pg", "ual_pg2", "ual_pg3", "ual_pg4")
 _REQUIRED_UI_PROP_NAMES = ("scope", "assets", "online_results", "status_message")
@@ -156,6 +154,7 @@ def save_prefs_config(cfg=None, *, skip_remote_sync: bool = False) -> dict:
     ):
         prefs.cache_dir = repaired
     ual_config.save_config(cfg, repaired)
+    ual_config.remember_cache_dir(repaired)
     _active_config_cache = cfg
     _active_config_cache_dir = repaired
     _active_config_cache_gen = ual_config.save_generation()
@@ -220,69 +219,117 @@ def hydrate_prefs_from_config(prefs=None) -> None:
                 pass
 
 
-def hydrate_storage_prefs_from_config(prefs=None) -> None:
-    """Apply library/cache/copy flags from settings.json when RNA is empty or unsafe.
+_SAVED_PREFS = ual_config.SAVED_PREFS
 
-    Used after terminal/repair writes so Blender Preferences pick up shared-library
-    fixes without wiping secrets. RNA still wins on later user edits via save_prefs.
-    """
-    prefs = prefs or _get_prefs()
+
+def _pref_is_set(prefs, name: str) -> bool:
+    """True when Blender itself stores a value for this preference."""
     try:
-        cfg = ual_config.load_config(active_cache_dir(prefs))
+        return bool(prefs.is_property_set(name))
     except Exception:
-        return
-    online = cfg.get("online") if isinstance(cfg.get("online"), dict) else {}
+        return False
 
-    disk_roots = [
-        os.path.normpath(r)
-        for r in (cfg.get("library_roots") or [])
-        if isinstance(r, str) and r.strip()
-    ]
-    rna_roots = [
-        os.path.normpath(item.path) for item in prefs.library_roots if (item.path or "").strip()
-    ]
-    rna_keys = {os.path.normcase(r) for r in rna_roots}
-    missing = [r for r in disk_roots if os.path.normcase(r) not in rna_keys]
-    if disk_roots and (not rna_roots or missing):
+
+def _adopt_saved_settings(prefs, raw: dict, *, overwrite: bool = False) -> None:
+    """Fill preferences Blender has no value for (reinstall, new version) from settings.json.
+
+    ``overwrite`` replaces the user's current values too (restoring a backup).
+    """
+    cfg = ual_config.coerce_config(raw)
+
+    def adopt(name, value) -> None:
+        if not overwrite and _pref_is_set(prefs, name):
+            return
         try:
-            if not rna_roots:
-                prefs.library_roots.clear()
-                for root in disk_roots:
-                    item = prefs.library_roots.add()
-                    item.path = root
-                prefs.library_root = disk_roots[0]
-            else:
-                for root in missing:
-                    item = prefs.library_roots.add()
-                    item.path = root
+            setattr(prefs, name, value)
         except Exception:
             pass
 
-    disk_cache = str(cfg.get("cache_dir") or "").strip()
-    if disk_cache:
-        try:
-            prefs.cache_dir = paths.repair_cache_dir(
-                disk_cache,
-                [item.path for item in prefs.library_roots if item.path] or disk_roots,
-            )
-        except Exception:
-            pass
+    for section, keys in _SAVED_PREFS.items():
+        saved = raw.get(section) if isinstance(raw.get(section), dict) else {}
+        for key, name in keys.items():
+            if key in saved:
+                adopt(name, cfg[section][key])
 
-    if "copy_to_library" in online:
+    online = raw.get("online") if isinstance(raw.get("online"), dict) else {}
+    toggles = online.get("source_toggles")
+    listed = online.get("enabled_sources")
+    if isinstance(toggles, dict):
+        for sid in SOURCE_IDS:
+            if sid in toggles:
+                adopt(f"enable_{sid}", bool(toggles[sid]))
+    elif isinstance(listed, list) and listed:
+        # Older files only list usable sources: a missing Fab may just mean "not Pro"
+        for sid in SOURCE_IDS:
+            if sid in listed or sid != "fab":
+                adopt(f"enable_{sid}", sid in listed)
+
+
+def _adopt_saved_storage(prefs, raw: dict) -> None:
+    """Add library folders from settings.json that Blender does not know about."""
+    known = {
+        os.path.normcase(os.path.normpath(item.path))
+        for item in prefs.library_roots
+        if (item.path or "").strip()
+    }
+    for root in raw.get("library_roots") or []:
+        if not isinstance(root, str) or not root.strip():
+            continue
+        root = os.path.normpath(root)
+        if os.path.normcase(root) in known:
+            continue
+        known.add(os.path.normcase(root))
         try:
-            prefs.copy_to_library = bool(online.get("copy_to_library"))
+            prefs.library_roots.add().path = root
         except Exception:
             pass
-    if "index_downloads" in online:
-        try:
-            prefs.index_downloads = bool(online.get("index_downloads"))
-        except Exception:
-            pass
-    if "keep_cache" in online:
-        try:
-            prefs.keep_cache = bool(online.get("keep_cache"))
-        except Exception:
-            pass
+    if not (prefs.library_root or "").strip() and len(prefs.library_roots):
+        prefs.library_root = prefs.library_roots[0].path
+
+
+def apply_backup_settings(settings: dict, folders=()) -> int:
+    """Main thread: use settings from a backup. Returns how many library folders were added."""
+    prefs = _get_prefs()
+    raw = {k: v for k, v in (settings or {}).items() if k in _SAVED_PREFS and isinstance(v, dict)}
+    raw["library_roots"] = library_roots_from_prefs(prefs)
+    raw["cache_dir"] = prefs.cache_dir
+    before = len(prefs.library_roots)
+    with pause_prefs_saves():
+        _adopt_saved_settings(prefs, raw, overwrite=True)
+        _adopt_saved_storage(prefs, {"library_roots": list(folders)})
+    save_prefs_config()
+    return len(prefs.library_roots) - before
+
+
+def add_favorites(paths_to_add) -> int:
+    """Main thread: add favorites to the current list, keeping what is there."""
+    cfg = prefs_to_config()
+    favorites = list(cfg.get("favorites") or [])
+    known = {ual_config.norm_asset_path_key(p) for p in favorites}
+    new = []
+    for path in paths_to_add or []:
+        key = ual_config.norm_asset_path_key(path)
+        if path and key not in known:
+            known.add(key)
+            new.append(path)
+    if new:
+        cfg["favorites"] = favorites + new
+        save_prefs_config(cfg)
+    return len(new)
+
+
+_prefs_save_paused = 0
+
+
+@contextmanager
+def pause_prefs_saves():
+    """Change many preferences without writing settings.json for each one."""
+    global _prefs_save_paused
+    _prefs_save_paused += 1
+    try:
+        yield
+    finally:
+        _prefs_save_paused -= 1
 
 
 # Slider RNA updates fire on every drag tick. Persist once after the value settles.
@@ -334,6 +381,8 @@ def _cancel_debounced_prefs_save() -> None:
 def _schedule_debounced_prefs_save() -> None:
     """Write settings.json ~200ms after the last slider tick (not on every tick)."""
     global _prefs_save_pending
+    if _prefs_save_paused:
+        return
     _prefs_save_pending = True
     try:
         if reschedule_one_shot_timer(
@@ -347,6 +396,8 @@ def _schedule_debounced_prefs_save() -> None:
 
 def _sync_prefs_update(_self, _context) -> None:
     """Write AddonPreferences → settings.json when a durable prop changes."""
+    if _prefs_save_paused:
+        return
     try:
         save_prefs_config()
     except Exception:
@@ -374,17 +425,6 @@ def _account_addon_key_update(self, _context) -> None:
             pass
         return
     _sync_prefs_update(self, _context)
-
-
-def _sync_blend_normals_prefs(self, context) -> None:
-    """Import-tab default also drives the N-panel scene toggle (one authority)."""
-    _sync_prefs_update(self, context)
-    try:
-        scene = getattr(context, "scene", None) if context else None
-        if scene is not None and hasattr(scene, "ual_blend_blend_normals"):
-            scene.ual_blend_blend_normals = bool(self.material_blend_blend_normals)
-    except Exception:
-        pass
 
 
 def _sync_prefs_slider_update(_self, _context) -> None:
@@ -478,6 +518,18 @@ class UAL_OnlineResultItem(PropertyGroup):
     )
 
 
+def draw_scatter_options(layout, prefs) -> None:
+    """How copies differ — same rows in Preferences and the sidebar's Drop options."""
+    col = layout.column()
+    col.enabled = prefs.drop_placement != "origin"
+    col.label(text="Copies (type a number while dragging)")
+    col.prop(prefs, "scatter_random_rotation")
+    col.prop(prefs, "scatter_random_size")
+    amount = col.row()
+    amount.enabled = prefs.scatter_random_size
+    amount.prop(prefs, "scatter_size_variation")
+
+
 class UAL_AddonPreferences(AddonPreferences):
     """Shown under Preferences → Get Extensions → Universal Asset Library (expanded)."""
 
@@ -507,11 +559,6 @@ class UAL_AddonPreferences(AddonPreferences):
         name="Platform diagnostics",
         description="Show per-source Online / Offline / Need sign-in table",
         default=False,
-    )
-    show_all_online_sources: BoolProperty(
-        name="Show all sources",
-        description="Deprecated — Preferences always lists every connector",
-        default=True,
     )
     show_advanced_download: BoolProperty(
         name="Advanced download options",
@@ -572,11 +619,14 @@ class UAL_AddonPreferences(AddonPreferences):
         subtype="PASSWORD",
         update=_account_addon_key_update,
     )
-    backup_cloud_status: StringProperty(
-        name="Cloud Backup Status",
-        description="Last known cloud backup revision or status (Preferences → Backup)",
-        default="Cloud: not fetched",
-        options={"HIDDEN"},
+    notify_updates: BoolProperty(
+        name="Notify About Updates",
+        description=(
+            "Tell me in Blender when a new UAL version is out: one message a day at most, "
+            "and an Update button at the top of the UAL sidebar"
+        ),
+        default=True,
+        update=_sync_prefs_update,
     )
     release_channel: EnumProperty(
         name="Release Channel",
@@ -735,7 +785,10 @@ class UAL_AddonPreferences(AddonPreferences):
     )
     match_size_on_import: BoolProperty(
         name="Match Size on Import",
-        description="Uniformly scale imported mesh to fit a target bbox size",
+        description=(
+            "Scale every import so its longest side is the target size. "
+            "Normalize Scale and Unit Scale have no effect while this is on"
+        ),
         default=False,
         update=_sync_prefs_update,
     )
@@ -748,7 +801,7 @@ class UAL_AddonPreferences(AddonPreferences):
     )
     unit_scale: FloatProperty(
         name="Unit Scale",
-        description="Extra uniform scale applied after import (non-Fab)",
+        description="Extra scale for every import. No effect with Match Size or Normalize Scale",
         default=1.0,
         min=0.0001,
         max=1000.0,
@@ -756,6 +809,7 @@ class UAL_AddonPreferences(AddonPreferences):
     )
     material_import_automap: BoolProperty(
         name="Auto-map textures (Smart UV)",
+        description="Add UVs to meshes that have none, so textures show on them",
         description=(
             "When applying materials, run Smart UV Project if the mesh has no usable UVs. "
             "Has no effect when Apply material is off"
@@ -767,9 +821,10 @@ class UAL_AddonPreferences(AddonPreferences):
     # Import extras
     normal_map_space: EnumProperty(
         name="Normal Map Space",
+        description="Used when the file name doesn't say. Names like _nor_gl or NormalDX always win",
         items=(
             ("OPENGL", "OpenGL", "Y+ (Blender / Substance default)"),
-            ("DIRECTX", "DirectX", "Flip green channel for DirectX normals"),
+            ("DIRECTX", "DirectX", "Y-, the green channel is flipped"),
         ),
         default="OPENGL",
         update=_sync_prefs_update,
@@ -788,6 +843,7 @@ class UAL_AddonPreferences(AddonPreferences):
     )
     normalize_scale: BoolProperty(
         name="Normalize Scale",
+        description="Scale every import so its longest side is 1 m. Match Size on Import replaces this",
         default=False,
         update=_sync_prefs_update,
     )
@@ -825,12 +881,72 @@ class UAL_AddonPreferences(AddonPreferences):
         default=True,
         update=_sync_prefs_update,
     )
+    drop_settle: BoolProperty(
+        name="Physics Drop",
+        description=(
+            "Dropped meshes fall, bounce, roll and slide on the scene until they come "
+            "to rest. Only the new asset moves; nothing is added to your scene. Tall "
+            "assets stay upright. Press P while dragging to turn this on or off"
+        ),
+        default=False,
+        update=_sync_prefs_update,
+    )
+    scatter_random_size: BoolProperty(
+        name="Random Size",
+        description=(
+            "Give each copy its own size when you type a number while dragging. "
+            "Off: all copies are the same size. Press S while dragging to switch"
+        ),
+        default=True,
+        update=_sync_prefs_update,
+    )
+    scatter_random_rotation: BoolProperty(
+        name="Random Rotation",
+        description=(
+            "Turn each copy a different way when you type a number while dragging. "
+            "Off: all copies face the same way (with Physics Drop they can still roll). "
+            "Press T while dragging to switch"
+        ),
+        default=True,
+        update=_sync_prefs_update,
+    )
+    scatter_size_variation: FloatProperty(
+        name="Size Variation",
+        description=(
+            "How much copies differ in size when Random Size is on. "
+            "0.35 gives 65% to 135%"
+        ),
+        default=0.35,
+        min=0.0,
+        max=0.9,
+        subtype="FACTOR",
+        update=_sync_prefs_update,
+    )
     organize_into_collection: BoolProperty(
         name="Put meshes into asset collection",
         description=(
-            "After importing a 3D asset, move its objects into a new Outliner "
+            "After importing a 3D asset, move its objects into an Outliner "
             "collection named after the asset (BlenderKit-style). Materials and "
             "HDRIs are unchanged"
+        ),
+        default=True,
+        update=_sync_prefs_update,
+    )
+    group_in_ual_collection: BoolProperty(
+        name="Keep everything in UAL Assets",
+        description=(
+            "One 'UAL Assets' collection holds a sub-collection per asset, and the same "
+            "asset always returns to its own. You can rename or move them. "
+            "Off: a new collection under the active one for every import"
+        ),
+        default=True,
+        update=_sync_prefs_update,
+    )
+    color_collections: BoolProperty(
+        name="Color asset collections",
+        description=(
+            "Give each new asset collection a random Outliner color. Blender has eight, "
+            "so the least used ones are picked first"
         ),
         default=True,
         update=_sync_prefs_update,
@@ -845,22 +961,23 @@ class UAL_AddonPreferences(AddonPreferences):
         default=True,
         update=_sync_prefs_update,
     )
-    material_blend_max_distance: FloatProperty(
-        name="Material Blend Max Distance",
-        description="Default outer proximity range for UAL Material Blend (Create)",
-        subtype="DISTANCE",
-        default=1.0,
-        min=0.0,
-        soft_max=5.0,
+    material_on_all_copies: BoolProperty(
+        name="Change all copies",
+        description=(
+            "Copies share one mesh. Off: a dropped material only changes the object you "
+            "drop it on. On: it changes every copy (key A while dragging a material)"
+        ),
+        default=False,
         update=_sync_prefs_update,
     )
-    material_blend_min_distance: FloatProperty(
-        name="Material Blend Min Distance",
-        description="Default inner proximity for UAL Material Blend (Create)",
+    material_blend_max_distance: FloatProperty(
+        name="Material Blend Max Distance",
+        description="How far the blend reaches from the source, for new Material Blend setups",
         subtype="DISTANCE",
         default=1.0,
         min=0.0,
-        soft_max=2.0,
+        max=100.0,
+        soft_max=5.0,
         update=_sync_prefs_update,
     )
     material_blend_live_noise_scale: FloatProperty(
@@ -873,20 +990,20 @@ class UAL_AddonPreferences(AddonPreferences):
     )
     material_blend_live_noise_amount: FloatProperty(
         name="Default Noise Amount",
-        description="Default edge Noise Amount for Material Blend Create",
+        description="Default edge Noise Amount for Material Blend Create. 0 gives a smooth edge",
         default=1.0,
         min=0.0,
-        soft_max=2.0,
+        max=2.0,
         update=_sync_prefs_update,
     )
     material_blend_blend_normals: BoolProperty(
         name="Blend Normals",
         description=(
-            "Default for Material Blend Normals (also toggled in the UAL sidebar). "
+            "Used for new Material Blend setups in every scene; the sidebar shows the same switch. "
             "Transfers custom normals from source (proximity-weighted)"
         ),
         default=True,
-        update=_sync_blend_normals_prefs,
+        update=_sync_prefs_update,
     )
     strip_megascans_billboard_lods: BoolProperty(
         name="Strip Megascans Billboard / Collision",
@@ -1056,8 +1173,7 @@ class UAL_AddonPreferences(AddonPreferences):
             op_pro.url = "https://universalassetlibrary.com/pricing"
             box.separator()
             box.label(text="Updates", icon="FILE_REFRESH")
-            row_chk = box.row(align=True)
-            row_chk.operator("ual.check_for_updates", text="Check for Updates", icon="FILE_REFRESH")
+            self._draw_update_controls(box)
             return
 
         help_col.label(text="Free Blender Community and paid Pro both need a UAL website account.")
@@ -1148,6 +1264,12 @@ class UAL_AddonPreferences(AddonPreferences):
             warn_row = box.row()
             warn_row.alert = True
             warn_row.label(text=warn, icon="ERROR")
+        self._draw_update_controls(box)
+
+        self._draw_backup_section(layout)
+
+    def _draw_update_controls(self, box) -> None:
+        box.prop(self, "notify_updates")
         row_chk = box.row(align=True)
         try:
             from . import update_manager
@@ -1160,10 +1282,15 @@ class UAL_AddonPreferences(AddonPreferences):
             elif st.get("checking"):
                 row_chk.enabled = False
                 row_chk.label(text="Checking for updates…", icon="TIME")
+            elif st.get("installed_version"):
+                row_chk.label(
+                    text=f"UAL {st['installed_version']} is installed. Restart Blender to use it.",
+                    icon="CHECKMARK",
+                )
             elif update_manager.update_install_offered(st):
                 row_chk.operator(
                     "ual.download_and_install_update",
-                    text="Download & Install Update",
+                    text=f"Update to {st['result'].get('latest_version') or 'the new version'}",
                     icon="IMPORT",
                 )
             else:
@@ -1172,7 +1299,12 @@ class UAL_AddonPreferences(AddonPreferences):
                     text="Check for Updates",
                     icon="FILE_REFRESH",
                 )
-            if not st.get("checking") and not st.get("installing") and st.get("summary"):
+            if (
+                not st.get("checking")
+                and not st.get("installing")
+                and not st.get("installed_version")
+                and st.get("summary")
+            ):
                 box.label(text=str(st["summary"])[:120], icon="INFO")
             if update_manager.update_install_offered(st):
                 box.label(text="Restart Blender after install to load the new version.", icon="ERROR")
@@ -1183,8 +1315,6 @@ class UAL_AddonPreferences(AddonPreferences):
                 icon="FILE_REFRESH",
             )
 
-        self._draw_backup_section(layout)
-
     def _draw_backup_section(self, layout) -> None:
         try:
             from . import preferences_pro_ui
@@ -1193,14 +1323,6 @@ class UAL_AddonPreferences(AddonPreferences):
         except ImportError:
             return
 
-    def _maybe_prefetch_cloud_backup_status(self) -> None:
-        """Once per Preferences session, fetch cloud revision without blocking draw."""
-        try:
-            from . import preferences_pro_ui
-
-            preferences_pro_ui.maybe_prefetch_cloud_backup_status(self)
-        except ImportError:
-            return
 
     def _draw_quick_setup(self, layout, context) -> None:
         """Status summary only — Health Check / tabs live in the footer and tab bar."""
@@ -1587,8 +1709,12 @@ class UAL_AddonPreferences(AddonPreferences):
             res_help.label(text="Applies to: Poly Haven, ambientCG, GPUOpen, LazyTextures, PBRPX.")
             res_help.label(text="No effect: Sketchfab, Poly Pizza, Three D Scans.")
         if bar_ok:
-            pipe.prop(self, "auto_open_asset_bar_on_search")
             pipe.prop(self, "hide_asset_bar_when_ual_sidebar")
+            row = pipe.row()
+            row.enabled = not self.hide_asset_bar_when_ual_sidebar
+            row.prop(self, "auto_open_asset_bar_on_search")
+            if self.hide_asset_bar_when_ual_sidebar:
+                pipe.label(text="Auto-open needs the hide option above to be off", icon="INFO")
         pipe.prop(
             self,
             "show_advanced_download",
@@ -1635,25 +1761,32 @@ class UAL_AddonPreferences(AddonPreferences):
         mats.prop(self, "apply_material_to_selected")
         row = mats.row()
         row.enabled = bool(self.apply_material_to_selected)
-        row.prop(self, "material_import_automap")
+        row.prop(self, "material_on_all_copies")
+        mats.prop(self, "material_import_automap")
         blend = mats.box()
         blend.label(text="Material Blend defaults", icon="NODE_MATERIAL")
         blend.prop(self, "material_blend_max_distance")
-        blend.prop(self, "material_blend_min_distance")
         blend.prop(self, "material_blend_live_noise_scale")
         blend.prop(self, "material_blend_live_noise_amount")
         blend.prop(self, "material_blend_blend_normals")
         tip = blend.column(align=True)
         tip.scale_y = 0.85
-        tip.label(text="Defaults for new Material Blend setups. Blend Normals syncs to the sidebar.")
+        tip.label(text="Used for new Material Blend setups, in every scene.")
 
         place = layout.box()
         place.label(text="Placement & size", icon="EMPTY_ARROWS")
+        place.label(text="Import and Download buttons")
         place.prop(self, "place_at_world_origin")
+        place.label(text="Dragging into the 3D View")
         place.prop(self, "drop_placement")
         row = place.row()
         row.enabled = self.drop_placement != "origin"
         row.prop(self, "drop_align_to_surface")
+        row = place.row()
+        row.enabled = self.drop_placement != "origin"
+        row.prop(self, "drop_settle")
+        draw_scatter_options(place, self)
+        place.label(text="Size")
         place.prop(self, "match_size_on_import")
         if self.match_size_on_import:
             place.prop(self, "match_size_target")
@@ -1661,9 +1794,18 @@ class UAL_AddonPreferences(AddonPreferences):
         outliner = layout.box()
         outliner.label(text="Outliner", icon="OUTLINER_COLLECTION")
         outliner.prop(self, "organize_into_collection")
-        tip = outliner.column(align=True)
-        tip.scale_y = 0.85
-        tip.label(text="Collection name = asset name (e.g. Wood Floor).")
+        sub = outliner.column()
+        sub.enabled = self.organize_into_collection
+        sub.prop(self, "group_in_ual_collection")
+        sub.prop(self, "color_collections")
+        if self.organize_into_collection:
+            tip = outliner.column(align=True)
+            tip.scale_y = 0.85
+            tip.label(
+                text="UAL Assets > Wood Floor"
+                if self.group_in_ual_collection
+                else "Active collection > Wood Floor"
+            )
 
         try:
             from . import pro_features
@@ -1675,7 +1817,9 @@ class UAL_AddonPreferences(AddonPreferences):
             fab = layout.box()
             fab.label(text="Fab / Megascans only", icon="MESH_DATA")
             fab.prop(self, "strip_megascans_billboard_lods")
-            fab.prop(self, "fab_unit_scale_mode")
+            row = fab.row()
+            row.enabled = not (self.match_size_on_import or self.normalize_scale)
+            row.prop(self, "fab_unit_scale_mode")
             tip = fab.column(align=True)
             tip.scale_y = 0.85
             tip.label(text="Never apply to Sketchfab, Poly Haven, or other sources.")
@@ -1694,8 +1838,15 @@ class UAL_AddonPreferences(AddonPreferences):
             adv.prop(self, "normal_map_space")
             scale = adv.box()
             scale.label(text="Scale & pivot", icon="EMPTY_ARROWS")
-            scale.prop(self, "normalize_scale")
-            scale.prop(self, "unit_scale")
+            row = scale.row()
+            row.enabled = not self.match_size_on_import
+            row.prop(self, "normalize_scale")
+            row = scale.row()
+            row.enabled = not (self.match_size_on_import or self.normalize_scale)
+            row.prop(self, "unit_scale")
+            if self.match_size_on_import or self.normalize_scale:
+                winner = "Match Size on Import" if self.match_size_on_import else "Normalize Scale"
+                scale.label(text=f"{winner} sets the final size", icon="INFO")
             if not self.place_at_world_origin:
                 scale.prop(self, "pivot_to_base")
 
@@ -2384,6 +2535,10 @@ def prefs_to_config() -> dict:
     online["keep_cache"] = bool(prefs.keep_cache)
     online["copy_to_library"] = bool(prefs.copy_to_library)
     online["enabled_sources"] = enabled_source_ids(prefs)
+    # The user's switches, Fab included even while Pro is locked
+    online["source_toggles"] = {
+        sid: bool(getattr(prefs, f"enable_{sid}", True)) for sid in SOURCE_IDS
+    }
     online["index_downloads"] = bool(getattr(prefs, "index_downloads", True))
     online["auto_search_on_open"] = bool(getattr(prefs, "auto_search_on_open", False))
     online["auto_open_asset_bar_on_search"] = bool(
@@ -2401,6 +2556,13 @@ def prefs_to_config() -> dict:
     imp["place_at_world_origin"] = bool(getattr(prefs, "place_at_world_origin", True))
     imp["drop_placement"] = getattr(prefs, "drop_placement", "surface") or "surface"
     imp["drop_align_to_surface"] = bool(getattr(prefs, "drop_align_to_surface", True))
+    imp["drop_settle"] = bool(getattr(prefs, "drop_settle", False))
+    imp["scatter_random_size"] = bool(getattr(prefs, "scatter_random_size", True))
+    imp["scatter_random_rotation"] = bool(getattr(prefs, "scatter_random_rotation", True))
+    imp["scatter_size_variation"] = float(getattr(prefs, "scatter_size_variation", 0.35))
+    imp["group_in_ual_collection"] = bool(getattr(prefs, "group_in_ual_collection", True))
+    imp["color_collections"] = bool(getattr(prefs, "color_collections", True))
+    imp["material_on_all_copies"] = bool(getattr(prefs, "material_on_all_copies", False))
     imp["organize_into_collection"] = bool(
         getattr(prefs, "organize_into_collection", True)
     )
@@ -2409,16 +2571,13 @@ def prefs_to_config() -> dict:
     imp["match_size_target"] = float(getattr(prefs, "match_size_target", 1.0) or 1.0)
     imp["material_import_automap"] = bool(getattr(prefs, "material_import_automap", True))
     imp["material_blend_max_distance"] = float(
-        getattr(prefs, "material_blend_max_distance", 1.0) or 1.0
-    )
-    imp["material_blend_min_distance"] = float(
-        getattr(prefs, "material_blend_min_distance", 1.0) or 1.0
+        getattr(prefs, "material_blend_max_distance", 1.0)
     )
     imp["material_blend_live_noise_scale"] = float(
-        getattr(prefs, "material_blend_live_noise_scale", 1.0) or 1.0
+        getattr(prefs, "material_blend_live_noise_scale", 1.0)
     )
     imp["material_blend_live_noise_amount"] = float(
-        getattr(prefs, "material_blend_live_noise_amount", 1.0) or 1.0
+        getattr(prefs, "material_blend_live_noise_amount", 1.0)
     )
     imp["material_blend_blend_normals"] = bool(
         getattr(prefs, "material_blend_blend_normals", True)
@@ -2442,6 +2601,7 @@ def prefs_to_config() -> dict:
     )
     channel = str(getattr(prefs, "release_channel", "stable") or "stable").strip().lower()
     releases["channel"] = channel if channel in ("stable", "beta") else "stable"
+    releases["notify"] = bool(getattr(prefs, "notify_updates", True))
     account = cfg.setdefault("account", {})
     # Same empty-RNA guard as online secrets (enable/disable / hydrate races).
     from . import online_auth
@@ -2467,32 +2627,37 @@ def prefs_to_config() -> dict:
     return cfg
 
 
-def ensure_storage_defaults() -> None:
+def ensure_storage_defaults(*, load_saved: bool = False) -> None:
+    """Make sure library and cache folders exist, then write settings.json.
+
+    ``load_saved`` (start-up only) first restores what settings.json holds and Blender
+    does not. Nothing may be written before that, or defaults replace the user's file.
+    """
     prefs = _get_prefs()
-    if not prefs.library_roots and not (prefs.library_root or "").strip():
-        prefs.library_root = paths.default_library_root()
-    if not prefs.library_roots and (prefs.library_root or "").strip():
-        item = prefs.library_roots.add()
-        item.path = prefs.library_root
-    roots = [item.path for item in prefs.library_roots if item.path] or [prefs.library_root]
-    roots = [r for r in roots if r]
-    repaired = paths.repair_cache_dir(prefs.cache_dir or "", roots or [paths.default_library_root()])
-    prefs.cache_dir = repaired
-    for root in roots:
-        if root:
+    with pause_prefs_saves():
+        if load_saved:
+            if not (prefs.cache_dir or "").strip():
+                prefs.cache_dir = ual_config.remembered_cache_dir()
+            raw = ual_config.read_saved_settings(active_cache_dir(prefs))
+            if raw:
+                _adopt_saved_storage(prefs, raw)
+                _adopt_saved_settings(prefs, raw)
+        if not prefs.library_roots and not (prefs.library_root or "").strip():
+            prefs.library_root = paths.default_library_root()
+        if not prefs.library_roots and (prefs.library_root or "").strip():
+            item = prefs.library_roots.add()
+            item.path = prefs.library_root
+        roots = [item.path for item in prefs.library_roots if item.path] or [prefs.library_root]
+        roots = [r for r in roots if r]
+        prefs.cache_dir = paths.repair_cache_dir(
+            prefs.cache_dir or "", roots or [paths.default_library_root()]
+        )
+        for root in roots:
             paths.ensure_dir(root)
-    paths.ensure_dir(prefs.cache_dir)
-    paths.ensure_dir(os.path.join(prefs.cache_dir, "config"))
-    # Hydrate tokens from disk BEFORE save — empty RNA must not wipe settings.json
-    hydrate_prefs_from_config(prefs)
-    hydrate_storage_prefs_from_config(prefs)
-    # Re-repair after storage hydrate (disk may point at legacy UAL CACHE)
-    roots = [item.path for item in prefs.library_roots if item.path] or [prefs.library_root]
-    roots = [r for r in roots if r]
-    prefs.cache_dir = paths.repair_cache_dir(
-        prefs.cache_dir or "", roots or [paths.default_library_root()]
-    )
-    paths.ensure_dir(prefs.cache_dir)
+        paths.ensure_dir(prefs.cache_dir)
+        paths.ensure_dir(os.path.join(prefs.cache_dir, "config"))
+        # Tokens from disk BEFORE save — empty RNA must not wipe settings.json
+        hydrate_prefs_from_config(prefs)
     save_prefs_config()
 
 

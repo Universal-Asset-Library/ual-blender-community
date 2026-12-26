@@ -1560,6 +1560,9 @@ class UAL_OT_hover_preview_pin(bpy.types.Operator):
         if not _preview_enabled():
             self.report({"WARNING"}, "Hover preview is disabled in Preferences")
             return {"CANCELLED"}
+        if not _pin_enabled():
+            self.report({"WARNING"}, "Pinning is turned off in Preferences > Previews")
+            return {"CANCELLED"}
         pinned = toggle_pin()
         if pinned:
             schedule_hover_preview(force=True)

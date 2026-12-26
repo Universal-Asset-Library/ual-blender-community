@@ -18,14 +18,15 @@ from typing import Any, Dict, List, Tuple
 PRINCIPLED_CHANNEL_PLAN: Tuple[Dict[str, Any], ...] = (
     {"channel": "albedo", "socket": "Base Color", "colorspace": "sRGB", "via": "color"},
     {"channel": "roughness", "socket": "Roughness", "colorspace": "Non-Color", "via": "scalar"},
+    {"channel": "gloss", "socket": "Roughness", "colorspace": "Non-Color", "via": "inverted_scalar"},
     {"channel": "metalness", "socket": "Metallic", "colorspace": "Non-Color", "via": "scalar"},
     {"channel": "normal", "socket": "Normal", "colorspace": "Non-Color", "via": "normal_map"},
     {"channel": "ao", "socket": "Base Color", "colorspace": "Non-Color", "via": "ao_multiply"},
     {"channel": "opacity", "socket": "Alpha", "colorspace": "Non-Color", "via": "alpha"},
     {"channel": "emissive", "socket": "Emission Color", "colorspace": "sRGB", "via": "color"},
     {"channel": "transmission", "socket": "Transmission Weight", "colorspace": "Non-Color", "via": "scalar"},
-    # Megascans foliage / cloth extras → Principled 4.x sockets
-    {"channel": "translucency", "socket": "Transmission Weight", "colorspace": "Non-Color", "via": "scalar"},
+    # Light shining through leaves: a Translucent BSDF mixed in (Transmission is glass)
+    {"channel": "translucency", "socket": "Surface", "colorspace": "Non-Color", "via": "translucent_mix"},
     {"channel": "fuzz", "socket": "Sheen Weight", "colorspace": "Non-Color", "via": "scalar"},
     {"channel": "specular", "socket": "Specular IOR Level", "colorspace": "Non-Color", "via": "scalar"},
     {"channel": "displacement", "socket": "Displacement", "colorspace": "Non-Color", "via": "displacement"},

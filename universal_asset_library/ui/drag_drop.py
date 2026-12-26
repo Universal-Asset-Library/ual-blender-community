@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import math
 import os
+import random
+import time
 
 import bpy
 import gpu
@@ -28,6 +30,7 @@ from .. import download_utils
 from .. import import_routing
 from .. import online_download
 from .. import paths
+from .. import preferences
 from .. import tasks_queue
 from .. import thumbnails
 from ..drop_placement import (
@@ -35,9 +38,11 @@ from ..drop_placement import (
     facing_normal,
     fit_surface,
     ground_plane_intersection,
+    is_tall,
     snap_on_plane,
     surface_samples,
 )
+from ..drop_physics import STEP_S, DropBody, link_neighbours, scatter_layout, stack_heights
 from ..indexer import classify_path
 from ..sources import get_source
 from .gpu_overlay_draw import draw_rect, draw_text, fit_text
@@ -67,7 +72,34 @@ _waiting_draw_handle = None
 # Ground further than this many view distances away is "at the horizon"
 _MAX_GROUND_DISTANCE = 20.0
 _TURN_STEP = math.radians(45.0)
-_DROP_KEYS = "Shift tilt/upright · Ctrl grid · R turn · Esc cancel"
+_DROP_KEYS = "Shift tilt/upright · Ctrl grid · R turn · P physics {} · Esc cancel"
+# Time the physics may use per frame, and when skipping to the end
+_PHYSICS_BUDGET_S = 0.012
+_PHYSICS_SKIP_S = 1.0
+# Looking around and holding a modifier do not interrupt a falling asset
+_LOOK_EVENTS = ("MOUSEMOVE", "INBETWEEN", "MIDDLE", "WHEEL", "TRACKPAD", "NDOF", "TIMER",
+                "WINDOW", "LEFT_", "RIGHT_", "OSKEY", "NONE")
+
+
+# Copies per drop: typed while dragging. More than this is a job for Geometry Nodes
+_MAX_COPIES = 100
+_TYPING_S = 1.5  # a digit after this long starts a new number
+_DIGITS = {
+    name: digit
+    for digit, word in enumerate(
+        ("ZERO", "ONE", "TWO", "THREE", "FOUR", "FIVE", "SIX", "SEVEN", "EIGHT", "NINE")
+    )
+    for name in (word, f"NUMPAD_{digit}")
+}
+
+
+_SWITCHES = {
+    "P": ("_settle", "drop_settle"),
+    "S": ("_random_size", "scatter_random_size"),
+    "T": ("_random_turn", "scatter_random_rotation"),
+}
+# In Object Mode these hide collections: never let them through during a mesh drop
+_TOP_ROW = {name for name in _DIGITS if not name.startswith("NUMPAD")}
 
 
 def cancel_waiting_drops() -> None:
@@ -152,6 +184,15 @@ def mouse_over_eligible_drop_view3d(mouse_x: int, mouse_y: int) -> bool:
     area, region = _view3d_window_under_mouse(mouse_x, mouse_y)
     if area is None or region is None:
         return False
+    # The sidebar floats over the viewport: a drop there would land hidden behind it
+    for other in area.regions:
+        if (
+            other.type == "UI"
+            and other.width > 1
+            and other.x <= mouse_x < other.x + other.width
+            and other.y <= mouse_y < other.y + other.height
+        ):
+            return False
     return drop_target_is_eligible_view3d(
         area_type=area.type,
         region_type=region.type,
@@ -362,6 +403,346 @@ def _surface_under_asset(context, target: dict, radius: float):
         return location, normal
 
 
+class _SceneCaster:
+    """``cast(start, end)`` against the visible meshes, for ``drop_physics``.
+
+    Objects are tested one by one instead of with ``scene.ray_cast``, so falling
+    assets never hit themselves and nothing has to be hidden.
+    """
+
+    def __init__(self, context, own_objects, floor: float):
+        from mathutils import Vector
+
+        self._context = context
+        self._floor = floor
+        self._floor_on = {}
+        self._near = {}
+        self._all = []
+        own = {obj.name for obj in own_objects}
+        for obj in context.view_layer.objects:
+            if obj.type != "MESH" or obj.name in own or not obj.visible_get():
+                continue
+            world = obj.matrix_world.copy()
+            if abs(world.determinant()) < 1e-12:
+                continue
+            corners = [world @ Vector(c) for c in obj.bound_box]
+            lo = [min(c[i] for c in corners) for i in range(3)]
+            hi = [max(c[i] for c in corners) for i in range(3)]
+            inverse = world.inverted()
+            self._all.append(
+                (obj, lo, hi, world, inverse, inverse.to_3x3(), inverse.to_3x3().transposed())
+            )
+        self.depsgraph = context.evaluated_depsgraph_get()
+
+    def refresh(self, bodies) -> None:
+        """Before each batch of steps: what is close, and is there ground below?"""
+        self.depsgraph = self._context.evaluated_depsgraph_get()
+        moving = [b for b in bodies if not b.done]
+        if not moving:
+            return
+        # Once for the whole group, so a big scene is not searched for every copy
+        reach = max(b.size + 0.1 * sum(abs(v) for v in b.vel) for b in moving)
+        lo = [min(b.pos[i] for b in moving) - reach for i in range(2)]
+        hi = [max(b.pos[i] for b in moving) + reach for i in range(2)]
+        around = [e for e in self._all if all(e[1][i] <= hi[i] and e[2][i] >= lo[i] for i in (0, 1))]
+        for body in moving:
+            x, y, z = body.pos
+            self._near[id(body)] = [
+                e for e in around
+                if all(e[1][i] - reach <= body.pos[i] <= e[2][i] + reach for i in range(3))
+            ]
+            column = [e for e in around if e[1][0] <= x <= e[2][0] and e[1][1] <= y <= e[2][1]]
+            # Past every edge: an invisible floor, or it would fall forever
+            self._floor_on[id(body)] = self.below(column, x, y, z) is None
+
+    def below(self, entries, x, y, z):
+        """First surface straight down from a point, ``(point, normal)`` or ``None``."""
+        bottom = min([e[1][2] for e in entries] + [z]) - 1.0
+        return self._hit(entries, (x, y, z), (x, y, bottom))
+
+    def ground(self, x, y, z):
+        column = [e for e in self._all if e[1][0] <= x <= e[2][0] and e[1][1] <= y <= e[2][1]]
+        return self.below(column, x, y, z)
+
+    def anything(self, start, end):
+        return self._hit(self._all, start, end)
+
+    def _hit(self, entries, start, end):
+        if not entries:
+            return None
+        from mathutils import Vector
+
+        # Runs thousands of times per frame: plain comparisons, vectors only when needed
+        x0, y0, z0 = start
+        x1, y1, z1 = end
+        if x0 > x1:
+            x0, x1 = x1, x0
+        if y0 > y1:
+            y0, y1 = y1, y0
+        if z0 > z1:
+            z0, z1 = z1, z0
+        best = None
+        for obj, lo, hi, world, inverse, turn, normals in entries:
+            if (
+                z0 > hi[2] or z1 < lo[2] or x0 > hi[0] or x1 < lo[0] or y0 > hi[1] or y1 < lo[1]
+            ):
+                continue
+            if best is None:
+                start, end = Vector(start), Vector(end)
+            hit = _ray_object(obj, world, inverse, turn, normals, start, end, self.depsgraph)
+            if hit and (best is None or hit[0] < best[0]):
+                best = hit
+        return best[1:] if best else None
+
+    def for_body(self, body_id):
+        """The ``cast`` of one asset; ``body_id()`` names it once it exists."""
+
+        def cast(start, end):
+            key = body_id()
+            hit = self._hit(self._near.get(key, self._all), start, end)
+            if hit is None and self._floor_on.get(key) and end[2] < self._floor <= start[2]:
+                k = (start[2] - self._floor) / (start[2] - end[2])
+                spot = (start[0] + (end[0] - start[0]) * k, start[1] + (end[1] - start[1]) * k)
+                return (*spot, self._floor), UP
+            return hit
+
+        return cast
+
+
+def _ray_object(obj, world, inverse, turn, normals, start, end, depsgraph):
+    """``(distance squared, point, normal)`` in world space, or ``None``."""
+    ray = turn @ (end - start)
+    length = ray.length
+    if length < 1e-12:
+        return None
+    found, spot, normal, _i = obj.ray_cast(
+        inverse @ start, ray, distance=length, depsgraph=depsgraph
+    )
+    if not found:
+        return None
+    spot = world @ spot
+    return (spot - start).length_squared, tuple(spot), tuple((normals @ normal).normalized())
+
+
+class _Falling:
+    """One simulated copy: its body, objects, and its shape for the other copies."""
+
+    def __init__(self, body, place, parts, caster):
+        self.body, self.place = body, place
+        self.objects, self.start = [], {}
+        self._parts, self._caster = parts, caster
+        self._pose = self._placed = None
+        self.seated = False
+
+    def cast(self, start, end):
+        from mathutils import Matrix, Vector
+
+        if self._pose is not self.body.pos:  # moved since the last test
+            self._pose = self.body.pos
+            move = Matrix(self.body.matrix())
+            self._placed = []
+            for obj, local in self._parts:
+                world = move @ local
+                inverse = world.inverted()
+                turn = inverse.to_3x3()
+                self._placed.append((obj, world, inverse, turn, turn.transposed()))
+        start, end = Vector(start), Vector(end)
+        hits = [_ray_object(*p, start, end, self._caster.depsgraph) for p in self._placed]
+        hits = [h for h in hits if h]
+        return min(hits)[1:] if hits else None
+
+
+def _scatter_on_surface(
+    context, objects, target: dict, layout, *, tilt: bool, spin: float = 0.0
+) -> int:
+    """Copies standing on the ground around the drop point (no physics)."""
+    from .. import geo_import
+    from ..drop_placement import placement_matrix
+
+    anchor = tuple(geo_import.placement_anchor(objects))
+    start = geo_import.root_matrices(objects)
+    caster = _SceneCaster(context, objects, 0.0)
+    x, y, z = target["location"]
+    top = z + max(math.hypot(p[0], p[1]) for p in layout) + geo_import.footprint_radius(objects)
+    spots = []
+    for dx, dy, turn, scale in layout:
+        hit = caster.ground(x + dx, y + dy, top) if dx or dy else (target["location"], target["normal"])
+        if hit is None:
+            if target["object"]:
+                continue  # past the edge of the ground
+            hit = (x + dx, y + dy, z), UP
+        point, normal = hit
+        normal = normal if normal[2] >= 0.0 else tuple(-c for c in normal)
+        spots.append(placement_matrix(anchor, point, normal if tilt else UP, spin + turn, scale))
+    copies = [objects] + [geo_import.duplicate_import(objects) for _ in spots[1:]]
+    for copy, matrix in zip(copies, spots):
+        geo_import.move_roots(copy, _names_to(copy, objects, start), matrix)
+    return len(spots)
+
+
+def _names_to(copy, originals, start: dict) -> dict:
+    """``root_matrices`` of the original, keyed by the copy's object names."""
+    return {c.name: start[o.name] for o, c in zip(originals, copy) if o.name in start}
+
+
+class _PhysicsDrop:
+    """The falling assets: simulation plus the Blender objects it moves."""
+
+    def __init__(self, context, objects, target: dict, layout=((0.0, 0.0, 0.0, 1.0),)):
+        from mathutils import Matrix
+
+        from .. import geo_import
+
+        self._geo = geo_import
+        self.items = []
+        many = len(layout) > 1
+        turned = any(p[2] for p in layout)  # Random Rotation is on
+        detail = {"directions": 64, "cells": 3} if many else {}
+        points, fine = geo_import.contact_points(objects, **detail)
+        self.ok = bool(points)
+        if not self.ok:
+            return
+        self._step = STEP_S * 2.0 if many else STEP_S
+        self._budget = _PHYSICS_BUDGET_S * (2.0 if many else 1.0)
+        # A few hundred points are plenty to seat each of many copies
+        self._fine = fine[:: max(1, len(fine) // 200)] if many else fine
+        start = geo_import.root_matrices(objects)
+        parts = [(o, o.matrix_world.copy()) for o in objects if o.type == "MESH"]
+        lo = [min(p[i] for p in points) for i in range(3)]
+        center = [(lo[i] + max(p[i] for p in points)) * 0.5 for i in range(3)]
+        size = max(max(p[i] for p in points) - lo[i] for i in range(3))
+        reach = max(math.dist(p, center) for p in points)
+        spot, normal = target["location"], target["normal"]
+        # Clear of the slope or wall it was dropped on
+        inside = min(sum((p[i] - spot[i]) * normal[i] for i in range(3)) for p in points)
+        shift = [-min(inside, 0.0) * normal[i] for i in range(3)]
+        half = center[2] - lo[2]
+        floor = 0.0 if lo[2] + shift[2] >= -1e-3 else spot[2] - 20.0 * (half * 2.0 + 1.0)
+        self._caster = caster = _SceneCaster(context, objects, floor)
+        try:
+            unit = float(context.scene.unit_settings.scale_length) or 1.0
+        except Exception:
+            unit = 1.0
+        # Start in the air: by its own size, or as far as a ceiling allows
+        around = max(math.hypot(p[0], p[1]) for p in layout)
+        x0, y0, z0 = (center[i] + shift[i] for i in range(3))
+        heights = []
+        for dx, dy, _turn, scale in layout:
+            z = z0
+            if dx or dy:
+                hit = caster.ground(x0 + dx, y0 + dy, z0 + around)
+                z = (hit[0][2] if hit else spot[2]) + half * scale
+            lift = size * scale * (1.0 + (random.random() * 0.5 if many else 0.0))
+            roof = caster.anything((x0 + dx, y0 + dy, z), (x0 + dx, y0 + dy, z + half * scale + lift))
+            if roof is not None:
+                lift = max(0.0, roof[0][2] - z - half * scale * 1.05)
+            heights.append(z + lift)
+        heights = stack_heights([(x0 + p[0], y0 + p[1], reach * p[3]) for p in layout], heights)
+        for (dx, dy, turn, scale), z in zip(layout, heights):
+            place = (
+                Matrix.Translation((x0 + dx, y0 + dy, z))
+                @ Matrix.Rotation(turn, 4, "Z")
+                @ Matrix.Scale(scale, 4)
+                @ Matrix.Translation([-c for c in center])
+            )
+            holder = []
+            body = DropBody(
+                [_moved(place, p) for p in points],
+                caster.for_body(lambda holder=holder: id(holder[0]) if holder else 0),
+                gravity=9.81 / unit,
+            )
+            holder.append(body)
+            body.take_turns = many
+            if turned:  # a little tumble, or they all land the same way up
+                body.spin = (random.uniform(-2, 2), random.uniform(-2, 2), random.uniform(-1, 1))
+            self.items.append(_Falling(body, place, [(o, place @ m) for o, m in parts], caster))
+        # Last, so nothing is left behind if any of the above fails
+        for index, item in enumerate(self.items):
+            item.objects = geo_import.duplicate_import(objects) if index else objects
+            names = _names_to(item.objects, objects, start)
+            item.start = {name: item.place @ world for name, world in names.items()}
+        self._by_body = {id(item.body): item for item in self.items}
+        self._last = time.monotonic()
+        self._owed = 0.0
+        self._show(self.items)
+
+    @property
+    def done(self) -> bool:
+        return all(item.body.done for item in self.items)
+
+    def _show(self, items) -> None:
+        for item in items:
+            self._geo.move_roots(item.objects, item.start, item.body.matrix())
+
+    def _steps(self, count: int, deadline: float) -> None:
+        bodies = [item.body for item in self.items]
+        self._caster.refresh(bodies)
+        moving = [b for b in bodies if not b.done]
+        if len(bodies) > 1:
+            fastest = max((sum(abs(v) for v in b.vel) for b in moving), default=0.0)
+            link_neighbours(
+                bodies, lambda b: self._by_body[id(b)].cast, 2.0 * fastest * count * self._step
+            )
+        for _ in range(count):
+            for body in moving:
+                body.step(self._step)
+            if time.monotonic() > deadline:
+                break
+
+    def _seat_finished(self) -> None:
+        for item in self.items:
+            if item.body.done and not item.seated:
+                item.seated = True
+                if not item.body._leaning_on:
+                    item.body.seat([_moved(item.place, p) for p in self._fine])
+
+    def tick(self) -> bool:
+        """Advance by the time that really passed. False once all are at rest."""
+        now = time.monotonic()
+        owed = min(now - self._last + self._owed, 0.05)
+        self._last = now
+        count = int(owed / self._step)
+        self._owed = owed - count * self._step
+        moving = [item for item in self.items if not item.seated]
+        # Heavy scenes get slow motion, never a frozen Blender
+        self._steps(count, now + self._budget)
+        self._seat_finished()
+        self._show(moving)
+        return not self.done
+
+    def finish(self) -> None:
+        """Skip straight to where everything comes to rest."""
+        deadline = time.monotonic() + _PHYSICS_SKIP_S * (3.0 if len(self.items) > 1 else 1.0)
+        while not self.done and time.monotonic() < deadline:
+            self._steps(8, deadline)
+        self._caster.refresh([item.body for item in self.items])
+        lying = [item for item in self.items if item.body.done]
+        # Lowest first, so the rest of a pile comes down on top of it
+        for item in sorted(self.items, key=lambda i: i.body.pos[2]):
+            body = item.body
+            if body.done:
+                continue
+            under = [
+                o for o in lying
+                if math.dist(o.body.pos[:2], body.pos[:2]) < o.body.reach + body.reach
+            ]
+            if under:
+                # Clear of the pile first
+                top = max(o.body.pos[2] + o.body.reach for o in under) + body.reach
+                body.pos = (*body.pos[:2], max(body.pos[2], top))
+            body.land([o.cast for o in under])
+            body._leaning_on = [o.body for o in under]
+            lying.append(item)
+        self._seat_finished()
+        self._show(self.items)
+
+
+def _moved(matrix, point):
+    from mathutils import Vector
+
+    return tuple(matrix @ Vector(point))
+
+
 def _task_text(task_id: str) -> tuple:
     """``(factor, text)`` for a running download."""
     for task in download_progress.snapshot_tasks():
@@ -543,14 +924,26 @@ def _draw_drag_ghost(op) -> None:
         blf.size(font_id, 12)
         blf.color(font_id, 0.95, 0.95, 0.95, 1.0)
         blf.position(font_id, ox, oy - 16, 0)
-        blf.draw(font_id, label[:40])
+        label = label[:40] + (f"  x {op._copies}" if op._copies > 1 else "")
+        blf.draw(font_id, label)
         blf.size(font_id, 11)
         blf.color(font_id, 0.75, 0.75, 0.75, 1.0)
         blf.position(font_id, ox, oy - 32, 0)
         blf.draw(font_id, hint)
         if getattr(op, "_target", None):
             blf.position(font_id, ox, oy - 47, 0)
-            blf.draw(font_id, _DROP_KEYS)
+            blf.draw(font_id, _DROP_KEYS.format("on" if op._settle else "off"))
+            blf.position(font_id, ox, oy - 62, 0)
+            if op._copies > 1:
+                size = "on" if op._random_size else "off"
+                turn = "on" if op._random_turn else "off"
+                blf.draw(font_id, f"S random size {size} · T random rotation {turn}")
+                blf.position(font_id, ox, oy - 77, 0)
+                blf.draw(
+                    font_id, f"Up/Down spread {op._spread:.1f}x · Backspace undo digit"
+                )
+            else:
+                blf.draw(font_id, f"Type 2-{_MAX_COPIES} to drop many")
     except Exception:
         pass
 
@@ -607,7 +1000,7 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
     mouse (raycast). Releasing while an online asset is still downloading keeps
     that spot and frees Blender; the asset is placed when the file is ready.
     Meshes land on the surface under the cursor and follow its slope (Shift:
-    upright, Ctrl: grid, R: turn), or at the world origin when that is set in
+    upright, Ctrl: grid, R: turn, P: physics), or at the world origin when that is set in
     Preferences. The scene 3D cursor is **not** moved. Esc cancels.
     """
 
@@ -616,7 +1009,7 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
     bl_description = (
         "Download (if online) and drop the asset. Materials apply to the object "
         "under the mouse; meshes land on the surface you point at. "
-        "Shift: tilt or upright. Ctrl: snap to grid. R: turn. Esc: cancel."
+        "Shift: tilt or upright. Ctrl: snap to grid. R: turn. P: physics. Type a number: that many copies (S: random size, T: random rotation). Materials: A changes all copies. Esc: cancel."
     )
     bl_options = {"REGISTER", "UNDO"}
 
@@ -645,6 +1038,16 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
     _ctrl = False
     _align = True
     _at_origin = False
+    _settle = False
+    _all_copies = False
+    _fall = None  # running _PhysicsDrop
+    _copies = 1
+    _typed_at = 0.0
+    _spread = 1.0
+    _vary = 0.0
+    _random_size = True
+    _random_turn = True
+    _how = ""  # physics note for the status line
     _note = ""  # "raw isn't offered, used high"
     _last_ghost_area = None
     _placed = None  # drop target frozen on release while still downloading
@@ -670,7 +1073,15 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
         self._shift = self._ctrl = False
         self._align = bool(imp.get("drop_align_to_surface", True))
         self._at_origin = imp.get("drop_placement") == "origin"
+        self._settle = bool(imp.get("drop_settle", False))
+        self._all_copies = bool(imp.get("material_on_all_copies", False))
         self._note = ""
+        self._fall = None
+        self._copies, self._typed_at, self._spread = 1, 0.0, 1.0
+        self._vary = float(imp.get("scatter_size_variation", 0.35))
+        self._random_size = bool(imp.get("scatter_random_size", True))
+        self._random_turn = bool(imp.get("scatter_random_rotation", True))
+        self._how = ""
         self._last_ghost_area = None
         self._placed = None
         self._told_waiting = False
@@ -850,7 +1261,7 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
         self._draw_handle = bpy.types.SpaceView3D.draw_handler_add(
             _draw_drag_ghost, (self,), "WINDOW", "POST_PIXEL"
         )
-        context.workspace.status_text_set(self._header)
+        self._show_keys(context)
         # Force redraw so ghost appears immediately
         for area in context.screen.areas:
             if area.type == "VIEW_3D":
@@ -926,8 +1337,8 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
                     asset.metadata, res, fmt
                 )
                 if download_progress.is_cancelled(task_id):
-                    holder["cancelled"] = True
-                    return
+                    # Not "return": done() below must still free the download slot
+                    raise download_utils.DownloadCancelled("cancelled")
                 if copy_to_library and local:
                     download_progress.set_phase(task_id, "save", progress=90.0)
                     preview_src = ""
@@ -1008,7 +1419,7 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
                 self._header = f"UAL Drop: {asset_name} — release LMB to drop, Esc cancel"
                 if self._placed is None:
                     try:
-                        bpy.context.workspace.status_text_set(self._header)
+                        self._show_keys(bpy.context)
                     except Exception:
                         pass
                 index_msg = str(holder.get("index_error") or "").strip()
@@ -1091,7 +1502,127 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
         )
         if up is not UP:
             location, up = fitted, normal
-        geo_import.place_objects_at(objs, location, normal=up, spin=self._spin)
+        physics = self._settle and not self._shift
+        if physics and is_tall(geo_import.group_size(objs) or (1, 1, 0)):
+            # Trees and lamps would only ever fall over
+            physics, up, location = False, UP, target["location"]
+            self._how = "kept upright, it is tall"
+        layout = ((0.0, 0.0, 0.0, 1.0),)
+        if self._copies > 1:
+            layout = scatter_layout(
+                self._copies,
+                2.0 * geo_import.footprint_radius(objs),
+                # Physics nudges copies apart; without it they need more room
+                self._spread * (1.0 if physics else 1.7),
+                self._vary if self._random_size else 0.0,
+                random.Random(),
+                turn=self._random_turn,
+            )
+        spin = self._spin
+        if physics:
+            geo_import.place_objects_at(objs, target["location"], spin=spin)
+            spin = 0.0  # already turned, should physics fail below
+            try:
+                fall = _PhysicsDrop(context, objs, target, layout)
+                if fall.ok:
+                    self._fall = fall
+                    self._how = "physics, Esc to skip"
+                    return
+            except Exception as exc:  # noqa: BLE001 — a normal drop still works
+                print(f"[UAL] physics skipped: {exc}")
+        if self._copies > 1:
+            self._copies = _scatter_on_surface(
+                context, objs, target, layout, tilt=up is not UP, spin=spin
+            )
+            return
+        geo_import.place_objects_at(objs, location, normal=up, spin=spin)
+
+    def _type_count(self, event) -> bool:
+        """Number keys and spread while dragging a mesh. True when the key was ours."""
+        digit = _DIGITS.get(event.type)
+        if digit is None and event.type not in {"BACK_SPACE", "UP_ARROW", "DOWN_ARROW"}:
+            return False
+        # Holding 5 a moment too long must not become 55
+        held = digit is not None and getattr(event, "is_repeat", False)
+        if event.value != "PRESS" or held:
+            return True
+        if event.type == "UP_ARROW":
+            self._spread = min(self._spread * 1.25, 8.0)
+        elif event.type == "DOWN_ARROW":
+            self._spread = max(self._spread / 1.25, 0.25)
+        elif digit is None:
+            self._copies = max(1, self._copies // 10)
+        else:
+            now = time.monotonic()
+            fresh = now - self._typed_at > _TYPING_S
+            self._typed_at = now if digit or not fresh else 0.0
+            self._copies = max(1, min(digit if fresh else self._copies * 10 + digit, _MAX_COPIES))
+        return True
+
+    def _modal_falling(self, context, event):
+        """Until the asset is at rest. Any click or key skips to the end first."""
+        if event.type == "TIMER":
+            try:
+                running = self._fall.tick()
+            except Exception as exc:  # noqa: BLE001 — leave it where it got to
+                print(f"[UAL] physics stopped: {exc}")
+                running = False
+            _tag_view3d_redraw(context)
+            if running:
+                return {"RUNNING_MODAL"}
+            self._end_fall(context, skip=False)
+            return {"FINISHED"}
+        if event.value != "PRESS" or (
+            event.type != "LEFTMOUSE"
+            and event.type != "RIGHTMOUSE"
+            and event.type.startswith(_LOOK_EVENTS)
+        ):
+            return {"PASS_THROUGH"}
+        self._end_fall(context)
+        # The key still does its job (undo, a new drag), now on a finished drop
+        if event.type == "ESC" or event.type in _TOP_ROW:
+            return {"FINISHED"}
+        return {"FINISHED", "PASS_THROUGH"}
+
+    def _end_fall(self, context, *, skip: bool = True) -> None:
+        fall, self._fall = self._fall, None
+        if self._timer is not None:
+            try:
+                context.window_manager.event_timer_remove(self._timer)
+            except Exception:
+                pass
+            self._timer = None
+        if fall is not None and skip:
+            try:
+                fall.finish()
+            except Exception as exc:  # noqa: BLE001 — objects may be gone already
+                print(f"[UAL] physics stopped: {exc}")
+        _tag_view3d_redraw(context)
+
+    def cancel(self, context):
+        """Blender ends the modal itself (window closed): never leave it in mid-air."""
+        if self._fall is not None:
+            self._end_fall(context)
+        else:
+            self._cancelled = True
+            if self._task_id:
+                download_progress.request_cancel(self._task_id)
+            self._cleanup(context)
+
+    def _show_keys(self, context) -> None:
+        text = self._header
+        if canonical_import_type(self._asset_type) in MATERIAL_DROP_TYPES:
+            text += " · A: {}".format("all copies" if self._all_copies else "this object only")
+        context.workspace.status_text_set(text)
+
+    def _toggle(self, context, attribute: str, setting: str) -> None:
+        """P, S, T, A: same switches as in the sidebar, so both always agree."""
+        value = not getattr(self, attribute)
+        setattr(self, attribute, value)
+        prefs = preferences._get_prefs()
+        if prefs is not None and hasattr(prefs, setting):
+            setattr(prefs, setting, value)
+        self._tag_ghost_areas(context)
 
     def _modal_waiting(self, context, event):
         """Already released: never block input, just place the asset when it is ready."""
@@ -1140,6 +1671,8 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
         self._end_drag_ui(context)
 
     def modal(self, context, event):
+        if self._fall is not None:
+            return self._modal_falling(context, event)
         if self._placed is not None:
             return self._modal_waiting(context, event)
 
@@ -1151,6 +1684,27 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
             if event.value == "PRESS":
                 self._spin = (self._spin + _TURN_STEP) % math.tau
                 self._tag_ghost_areas(context)
+            return {"RUNNING_MODAL"}
+
+        if self._target and self._type_count(event):
+            self._tag_ghost_areas(context)
+            return {"RUNNING_MODAL"}
+
+        switch = _SWITCHES.get(event.type)
+        if switch and self._target:
+            # Size and rotation only matter, and only show, with several copies
+            if event.value == "PRESS" and not getattr(event, "is_repeat", False):
+                if event.type == "P" or self._copies > 1:
+                    self._toggle(context, *switch)
+            return {"RUNNING_MODAL"}
+
+        if event.type == "A" and canonical_import_type(self._asset_type) in MATERIAL_DROP_TYPES:
+            if event.value == "PRESS" and not getattr(event, "is_repeat", False):
+                self._toggle(context, "_all_copies", "material_on_all_copies")
+                self._show_keys(context)
+            return {"RUNNING_MODAL"}
+
+        if event.type in _TOP_ROW and canonical_import_type(self._asset_type) == "mesh":
             return {"RUNNING_MODAL"}
 
         if event.type == "MOUSEMOVE":
@@ -1193,7 +1747,7 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
                     self._cleanup(context)
                     self.report(
                         {"WARNING"},
-                        "Drop cancelled — release over a 3D View (not Outliner/Properties)",
+                        "Drop cancelled — release over the 3D View, not the sidebar or another editor",
                     )
                     return {"CANCELLED"}
                 if self._state == "ready":
@@ -1283,6 +1837,7 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
                 if spot:
                     self._place_mesh(context, objs, spot)
                 else:
+                    self._copies = 1
                     geo_import.place_at_world_origin(objs, snap_base=True)
             atype = canonical_import_type(
                 result.get("asset_type") or atype_hint or self._asset_type
@@ -1295,11 +1850,20 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
                         "No PBR maps found — check the download folder / source",
                     )
                 elif target is not None:
-                    _set_status(context, f"Material applied to {target.name}", -1)
-                    self.report({"INFO"}, f"Material applied to {target.name}")
+                    msg = f"Material applied to {target.name}"
+                    if self._all_copies and target.data.users > 1:
+                        msg += f" and its copies ({target.data.users} objects)"
+                    _set_status(context, msg, -1)
+                    self.report({"INFO"}, msg)
                 else:
                     _set_status(context, "Material built (select a mesh to assign)", -1)
                     self.report({"INFO"}, "Material built — select a mesh or drop onto one")
+            elif result.get("world") is not None:
+                msg = f"World light: {result['world'].name}"
+                if geo_import.previous_world(context.scene) is not None:
+                    msg += " (your previous world is in Drop Options)"
+                _set_status(context, msg, -1)
+                self.report({"INFO"}, msg)
             else:
                 if not spot:
                     where = "at the world origin"
@@ -1307,17 +1871,24 @@ class UAL_OT_asset_drag_drop(bpy.types.Operator):
                     where = f"on {spot['object']}"
                 else:
                     where = "on the ground"
-                msg = f"Placed {self._asset_name or 'asset'} {where}"
-                if self._note:
-                    msg += f" ({self._note})"
+                many = f"{self._copies} x " if self._copies > 1 else ""
+                msg = f"Placed {many}{self._asset_name or 'asset'} {where}"
+                notes = ", ".join(n for n in (self._how, self._note) if n)
+                if notes:
+                    msg += f" ({notes})"
                 _set_status(context, msg, -1)
                 self.report({"INFO"}, msg)
         except Exception as exc:  # noqa: BLE001
             self._cleanup(context)
+            if self._fall is not None:
+                self._end_fall(context)
             _report_error(self, exc)
             return {"CANCELLED"}
         self._cleanup(context)
-        return {"FINISHED"}
+        if self._fall is None:
+            return {"FINISHED"}
+        self._timer = context.window_manager.event_timer_add(1.0 / 60.0, window=context.window)
+        return {"RUNNING_MODAL"}
 
     def _cleanup(self, context):
         """End the gesture: timer, ghost, hover state, status text."""

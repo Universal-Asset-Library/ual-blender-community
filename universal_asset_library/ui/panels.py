@@ -132,6 +132,22 @@ def _online_selection_auth_gated(ui) -> bool:
         return False
 
 
+def _update_button() -> tuple:
+    try:
+        from .. import preferences, update_manager
+
+        state = update_manager.get_cached_state()
+        if state["installing"]:
+            return "Updating…", "TIME"
+        if state["installed_version"]:
+            return "Restart", "CHECKMARK"
+        if update_manager.notice_version(preferences.load_active_config()):
+            return "Update", "IMPORT"
+    except Exception:
+        pass
+    return "", "NONE"
+
+
 def _changelog_banner_visible() -> bool:
     try:
         from .. import preferences
@@ -212,6 +228,59 @@ def _bar_button_depressed() -> bool:
         return False
 
 
+def _any_online_source() -> bool:
+    from .. import preferences
+
+    try:
+        return bool(preferences.enabled_source_ids())
+    except Exception:
+        return True
+
+
+class UAL_PT_drop_options(bpy.types.Panel):
+    """Opened from the arrow beside Drop; HEADER keeps it out of the sidebar tabs."""
+
+    bl_label = "Drop Options"
+    bl_idname = "UAL_PT_drop_options"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "HEADER"
+
+    def draw(self, _context):
+        from .. import preferences
+
+        layout = self.layout
+        prefs = preferences._get_prefs()
+        if prefs is None:
+            return
+        layout.prop(prefs, "drop_placement")
+        col = layout.column()
+        col.enabled = prefs.drop_placement != "origin"
+        col.prop(prefs, "drop_align_to_surface")
+        col.prop(prefs, "drop_settle")
+        layout.separator()
+        preferences.draw_scatter_options(layout, prefs)
+        layout.separator()
+        col = layout.column()
+        col.label(text="Materials & HDRIs")
+        row = col.row()
+        row.enabled = prefs.apply_material_to_selected
+        row.prop(prefs, "material_on_all_copies")
+        col.operator("ual.restore_previous_world", icon="LOOP_BACK")
+
+
+def _draw_settle_toggle(row) -> None:
+    """Physics Drop on/off and the Drop options menu, beside Drop."""
+    from .. import preferences
+
+    prefs = preferences._get_prefs()
+    if prefs is None or not hasattr(prefs, "drop_settle"):
+        return
+    toggle = row.row(align=True)
+    toggle.enabled = prefs.drop_placement != "origin"
+    toggle.prop(prefs, "drop_settle", text="", icon=ACTION_ICONS["drop_settle"], toggle=True)
+    row.popover(UAL_PT_drop_options.__name__, text="", icon=ACTION_ICONS["drop_options"])
+
+
 def _draw_toolbar_library(layout, ui) -> None:
     """Primary (Import/Drop/Bar) | Favorite/Hide | Refresh/Index | Delete."""
     from .layout_breakpoints import (
@@ -238,6 +307,7 @@ def _draw_toolbar_library(layout, ui) -> None:
             text=action_text("Drop", show=extra),
             icon=ACTION_ICONS["drop"],
         )
+        _draw_settle_toggle(row)
         try:
             from .. import pro_features
             from . import asset_bar
@@ -319,6 +389,7 @@ def _draw_toolbar_online(layout, ui) -> bool:
         text=action_text("Drop", show=extra),
         icon=ACTION_ICONS["drop"],
     )
+    _draw_settle_toggle(row)
     try:
         from .. import pro_features
         from . import asset_bar
@@ -618,6 +689,10 @@ class UAL_PT_main_v020(bpy.types.Panel):
     def draw_header(self, context):
         row = self.layout.row(align=True)
         row.label(text=ADDON_VERSION)
+        # In the header on purpose: extra rows below would shift the hover preview hit areas
+        text, icon = _update_button()
+        if text:
+            row.operator("ual.update_notice", text=text, icon=icon)
         row.operator("ual.open_preferences", text="", icon=ACTION_ICONS["preferences"])
 
     def draw(self, context):
@@ -695,7 +770,10 @@ class UAL_PT_main_v020(bpy.types.Panel):
             depress=(mode == "list"),
         )
         capability_lines = 0
-        if online:
+        if online and not _any_online_source():
+            filters.label(text="All online sources are off", icon="INFO")
+            filters.label(text="Turn one on: Preferences > Online")
+        elif online:
             filters.prop(
                 ui, "online_source", text="Source" if labeled else "", icon=ACTION_ICONS["source"]
             )
@@ -804,7 +882,9 @@ class UAL_PT_material_blend_v020(bpy.types.Panel):
         compact = tier(width) == "narrow"
 
         layout.prop(scene, "ual_blend_mode", expand=True)
-        layout.prop(scene, "ual_blend_blend_normals")
+        from .. import preferences
+
+        layout.prop(preferences._get_prefs(), "material_blend_blend_normals")
         mode = getattr(scene, "ual_blend_mode", blend_c.MODE_OBJECT)
 
         if mode == blend_c.MODE_SETS:
@@ -1065,6 +1145,7 @@ class UAL_PT_status_v020(bpy.types.Panel):
 _CLASSES = (
     UAL_UL_assets_v020,
     UAL_UL_online_v020,
+    UAL_PT_drop_options,
     UAL_PT_main_v020,
     UAL_PT_assets_v020,
     UAL_PT_material_blend_v020,

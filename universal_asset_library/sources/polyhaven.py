@@ -11,8 +11,9 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence, Tuple
 
+from ..download_options import pick_resolution
 from ..download_utils import stream_download_file
 from ..http_ssl import urlopen
 from .base import AssetResult, AssetSource, SearchResults
@@ -21,6 +22,8 @@ API_BASE = "https://api.polyhaven.com"
 USER_AGENT = "UniversalAssetLibrary-Blender/0.1"
 
 TYPE_MAP = {"0": "hdri", "1": "texture", "2": "mesh"}
+# First one is what "Auto" uses
+_FORMATS = {"hdri": ("hdr", "exr"), "texture": ("jpg", "png", "exr"), "mesh": ("gltf",)}
 
 _CATALOG: Optional[dict] = None
 _CATALOG_AT = 0.0
@@ -107,7 +110,7 @@ class PolyHavenSource(AssetSource):
                     categories=cats,
                     tags=tags,
                     resolutions=["1k", "2k", "4k", "8k"],
-                    formats=["gltf", "hdr", "jpg", "png"] if atype != "mesh" else ["gltf"],
+                    formats=list(_FORMATS[atype]),
                 )
             )
         if q:
@@ -118,60 +121,79 @@ class PolyHavenSource(AssetSource):
 
     def download(self, asset: AssetResult, resolution: Optional[str], fmt: Optional[str], dest_folder: str, **kwargs) -> str:
         os.makedirs(dest_folder, exist_ok=True)
-        files = _http_json(f"{API_BASE}/files/{asset.asset_id}")
-        res = resolution or "1k"
-        fmt = (fmt or "").lower()
-        # HDRI
+        files = _http_json(f"{API_BASE}/files/{asset.asset_id}") or {}
         if asset.asset_type == "hdri":
-            block = (files.get("hdri") or {}).get(res) or {}
-            entry = block.get("hdr") or block.get("exr") or next(iter(block.values()), None)
-            if isinstance(entry, dict):
-                url = entry.get("url")
-                if url:
-                    out = os.path.join(dest_folder, os.path.basename(urllib.parse.urlparse(url).path) or f"{asset.asset_id}.hdr")
-                    stream_download_file(url, out)
-                    return out
-        # Texture maps
-        if asset.asset_type == "texture":
-            for map_name, resolutions in (files or {}).items():
-                if not isinstance(resolutions, dict):
+            tier, entry, got = _pick_file(files.get("hdri"), resolution, fmt, ("hdr", "exr"))
+            if entry:
+                out = os.path.join(dest_folder, _url_name(entry["url"], f"{asset.asset_id}.hdr"))
+                stream_download_file(entry["url"], out)
+                _note_delivered(asset, tier, got)
+                return out
+        elif asset.asset_type == "texture":
+            delivered = None
+            for map_name, tiers in files.items():
+                # Two normal maps that differ only in the green channel: one is enough
+                if map_name == "nor_dx" and isinstance(files.get("nor_gl"), dict):
                     continue
-                res_block = resolutions.get(res) or next(iter(resolutions.values()), {})
-                if not isinstance(res_block, dict):
-                    continue
-                # prefer png/jpg
-                for key in ("png", "jpg", "jpeg", "exr"):
-                    entry = res_block.get(key)
-                    if isinstance(entry, dict) and entry.get("url"):
-                        url = entry["url"]
-                        out = os.path.join(dest_folder, os.path.basename(urllib.parse.urlparse(url).path))
-                        stream_download_file(url, out)
-                        break
-            return dest_folder
-        # Mesh — gltf package
-        gltf = (files.get("gltf") or {}).get(res) or (files.get("gltf") or {}).get("1k")
-        if isinstance(gltf, dict):
-            url = (gltf.get("gltf") or gltf.get("url") or {}).get("url") if isinstance(gltf.get("gltf"), dict) else gltf.get("url")
-            # Poly Haven structure: files["gltf"]["1k"]["gltf"] = {url, include:{...}}
-            node = None
-            for _k, v in (files.get("gltf") or {}).items():
-                if isinstance(v, dict) and "gltf" in v:
-                    node = v["gltf"]
-                    break
-            if isinstance(node, dict) and node.get("url"):
-                main = node["url"]
-                out_main = os.path.join(
-                    dest_folder,
-                    os.path.basename(urllib.parse.urlparse(main).path) or f"{asset.asset_id}.gltf",
+                tier, entry, got = _pick_file(tiers, resolution, fmt, ("jpg", "png", "exr"))
+                if entry:
+                    stream_download_file(
+                        entry["url"], os.path.join(dest_folder, _url_name(entry["url"], map_name))
+                    )
+                    if delivered is None or map_name == "Diffuse":
+                        delivered = (tier, got)
+            if delivered:
+                _note_delivered(asset, *delivered)
+                return dest_folder
+        else:
+            tier, node, got = _pick_file(files.get("gltf"), resolution, "gltf", ("gltf",))
+            if node:
+                root = os.path.abspath(dest_folder)
+                stream_download_file(
+                    node["url"], os.path.join(root, _url_name(node["url"], f"{asset.asset_id}.gltf"))
                 )
-                stream_download_file(main, out_main)
-                includes = node.get("include") or {}
-                for rel, meta in includes.items():
-                    if isinstance(meta, dict) and meta.get("url"):
-                        target = os.path.normpath(os.path.join(dest_folder, rel))
-                        os.makedirs(os.path.dirname(target), exist_ok=True)
-                        if os.path.commonpath([dest_folder, target]) == os.path.normpath(dest_folder):
-                            stream_download_file(meta["url"], target)
+                for rel, meta in (node.get("include") or {}).items():
+                    target = os.path.normpath(os.path.join(root, rel))
+                    if not (isinstance(meta, dict) and meta.get("url")):
+                        continue
+                    if not target.startswith(root + os.sep):
+                        continue
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    stream_download_file(meta["url"], target)
+                _note_delivered(asset, tier, got)
                 # Return the package folder so staging keeps glTF bins/textures together
                 return dest_folder
         raise RuntimeError(f"No downloadable files for Poly Haven asset {asset.asset_id}")
+
+
+def _url_name(url: str, fallback: str) -> str:
+    return os.path.basename(urllib.parse.urlparse(url).path) or fallback
+
+
+def _pick_file(
+    tiers, resolution: Optional[str], fmt: Optional[str], formats: Sequence[str]
+) -> Tuple[str, Optional[dict], str]:
+    """``(size, file, format)`` closest to the wish from ``{size: {format: {url}}}``.
+
+    The first entry of ``formats`` is used when the wish does not exist.
+    """
+    usable: Dict[str, Dict[str, dict]] = {}
+    for tier, block in (tiers.items() if isinstance(tiers, dict) else ()):
+        if not isinstance(block, dict):
+            continue
+        found = {
+            f: block[f] for f in formats if isinstance(block.get(f), dict) and block[f].get("url")
+        }
+        if found:
+            usable[str(tier)] = found
+    tier = pick_resolution(list(usable), resolution or "1k")
+    if not tier:
+        return "", None, ""
+    wish = (fmt or "").strip().lower()
+    got = wish if wish in usable[tier] else next(iter(usable[tier]))
+    return tier, usable[tier][got], got
+
+
+def _note_delivered(asset: AssetResult, tier: str, fmt: str) -> None:
+    asset.metadata["actual_quality"] = tier
+    asset.metadata["actual_format"] = fmt

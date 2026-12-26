@@ -19,8 +19,17 @@ from typing import Any, Dict, Optional
 
 import bpy
 
+from . import material_reuse
 from .principled_plan import PRINCIPLED_CHANNEL_PLAN, principled_wire_plan  # noqa: F401
-from .texture_match import packed_channel_letter, prepare_import_texture_set
+from .texture_match import (
+    _iter_texture_files,
+    classify_maps,
+    group_texture_files,
+    normal_map_is_directx,
+    packed_channel_letter,
+    prepare_import_texture_set,
+    texture_set_of_file,
+)
 
 # Re-export plan helpers for callers that imported from material_builder
 __all_plan__ = ("PRINCIPLED_CHANNEL_PLAN", "principled_wire_plan")
@@ -55,19 +64,26 @@ def _set_image_colorspace(img: bpy.types.Image, colorspace: str) -> None:
 
 
 def _load_image(path: str, *, colorspace: str = "sRGB") -> Optional[bpy.types.Image]:
-    if not path or not os.path.isfile(path):
+    tiled = "<UDIM>" in (path or "")
+    first = (path or "").replace("<UDIM>", "1001")
+    if not first or not os.path.isfile(first):
         return None
-    abs_path = os.path.abspath(path)
+    abs_path = os.path.abspath(first)
+    keys = {_path_key(abs_path), _path_key(os.path.abspath(path))}
     for img in bpy.data.images:
+        if (img.source == "TILED") != tiled:
+            continue
         try:
             fp = img.filepath_from_user() if hasattr(img, "filepath_from_user") else img.filepath
         except Exception:
             fp = img.filepath
-        if os.path.normcase(os.path.normpath(fp or "")) == os.path.normcase(abs_path):
+        if _path_key(fp) in keys:
             _set_image_colorspace(img, colorspace)
             return img
     try:
-        img = bpy.data.images.load(abs_path, check_existing=True)
+        img = bpy.data.images.load(abs_path, check_existing=not tiled)
+        if tiled:
+            img.source = "TILED"  # Blender then finds the other tiles itself
     except RuntimeError:
         return None
     _set_image_colorspace(img, colorspace)
@@ -111,6 +127,12 @@ def _ensure_mix_multiply(nodes, location=(-200, 200)):
 
 def _scalar_from_tex(nodes, links, tex, letter: Optional[str], location=(0, 0)):
     """Float socket source: packed channel or grayscale from Color."""
+    if letter == "a":
+        try:
+            tex.image.alpha_mode = "CHANNEL_PACKED"  # alpha is data, not transparency
+        except Exception:
+            pass
+        return tex.outputs["Alpha"]
     if letter:
         sep = nodes.new("ShaderNodeSeparateColor")
         sep.location = location
@@ -135,8 +157,7 @@ def _wire_normal(nodes, links, bsdf, tex, *, normal_map_space: str = "OPENGL", l
         return
     normal_map = nodes.new("ShaderNodeNormalMap")
     normal_map.location = location
-    space = str(normal_map_space or "OPENGL").upper()
-    if space == "DIRECTX":
+    if normal_map_space == "DIRECTX":
         sep = nodes.new("ShaderNodeSeparateColor")
         comb = nodes.new("ShaderNodeCombineColor")
         inv = nodes.new("ShaderNodeMath")
@@ -153,13 +174,87 @@ def _wire_normal(nodes, links, bsdf, tex, *, normal_map_space: str = "OPENGL", l
     links.new(normal_map.outputs["Normal"], bsdf.inputs["Normal"])
 
 
+def _wire_gloss(nodes, links, bsdf, tex, letter: Optional[str]) -> None:
+    """Gloss / smoothness is roughness upside down."""
+    invert = nodes.new("ShaderNodeMath")
+    invert.operation = "SUBTRACT"
+    invert.location = (-90, tex.location[1])
+    invert.inputs[0].default_value = 1.0
+    src = _scalar_from_tex(nodes, links, tex, letter, location=(-260, tex.location[1]))
+    links.new(src, invert.inputs[1])
+    links.new(invert.outputs["Value"], bsdf.inputs["Roughness"])
+
+
+# Share of the light that passes through where the map is white
+_TRANSLUCENCY = 0.5
+
+
+def _wire_translucency(nodes, links, bsdf, out, tex, letter: Optional[str]) -> None:
+    """Leaves let light through in their own colour; transmission would make them glass."""
+    shine = nodes.new("ShaderNodeBsdfTranslucent")
+    shine.location = (120, 260)
+    color = bsdf.inputs["Base Color"]
+    links.new(color.links[0].from_socket if color.links else tex.outputs["Color"], shine.inputs["Color"])
+    if bsdf.inputs["Normal"].links:
+        links.new(bsdf.inputs["Normal"].links[0].from_socket, shine.inputs["Normal"])
+    amount = nodes.new("ShaderNodeMath")
+    amount.operation = "MULTIPLY"
+    amount.location = (-90, tex.location[1])
+    amount.inputs[1].default_value = _TRANSLUCENCY
+    if letter:
+        links.new(_scalar_from_tex(nodes, links, tex, letter), amount.inputs[0])
+    else:
+        links.new(tex.outputs["Color"], amount.inputs[0])  # a coloured map gives its brightness
+    alpha = bsdf.inputs["Alpha"]
+    if alpha.links:
+        # Nothing shines through where the leaf is cut out
+        cut = nodes.new("ShaderNodeMath")
+        cut.operation = "MULTIPLY"
+        cut.location = (60, tex.location[1])
+        links.new(amount.outputs["Value"], cut.inputs[0])
+        links.new(alpha.links[0].from_socket, cut.inputs[1])
+        amount = cut
+    mix = nodes.new("ShaderNodeMixShader")
+    mix.location = (400, 60)
+    out.location = (600, 0)
+    links.new(amount.outputs["Value"], mix.inputs[0])
+    links.new(bsdf.outputs["BSDF"], mix.inputs[1])
+    links.new(shine.outputs["BSDF"], mix.inputs[2])
+    links.new(mix.outputs["Shader"], out.inputs["Surface"])
+
+
+def _has_alpha(image) -> bool:
+    """``Image.channels`` is 4 for every 8-bit file, even JPG; ``depth`` tells the truth."""
+    try:
+        depth = int(image.depth or 0)
+        return depth // (32 if image.is_float else 8) in (2, 4)
+    except Exception:
+        return False
+
+
+def _alpha_holds_the_mask(image) -> bool:
+    """True when an opacity map has transparency in its alpha (checked on a tiny copy)."""
+    if not _has_alpha(image):
+        return False
+    small = None
+    try:
+        small = image.copy()
+        small.scale(64, 64)
+        alpha = list(small.pixels)[3::4]  # Blender arrays cannot step
+        return min(alpha) < 0.99
+    except Exception:
+        return False
+    finally:
+        if small is not None:
+            bpy.data.images.remove(small)
+
+
 def _wire_opacity(nodes, links, mat, bsdf, tex) -> None:
     """Opacity → Principled Alpha (Blender docs: usually Image Texture Alpha)."""
     if "Alpha" not in bsdf.inputs:
         return
-    # Prefer Alpha output when present (RGBA masks); grayscale maps → Red (float).
-    channels = int(getattr(getattr(tex, "image", None), "channels", 0) or 0)
-    if "Alpha" in tex.outputs and channels == 4:
+    # A mask is grey; only read its alpha when the picture is really stored there.
+    if "Alpha" in tex.outputs and _alpha_holds_the_mask(getattr(tex, "image", None)):
         links.new(tex.outputs["Alpha"], bsdf.inputs["Alpha"])
     elif "Color" in tex.outputs:
         sep = nodes.new("ShaderNodeSeparateColor")
@@ -192,7 +287,25 @@ def build_principled_material(
     One Image Texture node per unique file (ORM/ARM share a single node).
     Base Color always gets albedo Color (sRGB); AO multiplies into Base Color
     (standard PBR / Blender tutorial practice — avoids relying on optional AO socket).
+    The same maps give the same material again, unless it was edited.
     """
+    normal_space = str(((cfg or {}).get("import") or {}).get("normal_map_space") or "OPENGL")
+    key = material_reuse.key_for_maps(name, texture_set or {}, normal_space)
+    mat = material_reuse.find(key)
+    if mat is None:
+        mat = _new_principled_material(name, texture_set, normal_space)
+        material_reuse.remember(mat, key)
+    if assign_to is not None:
+        if isinstance(assign_to, (list, tuple)):
+            assign_material_to_objects(assign_to, mat, cfg=cfg, target_slot=target_slot)
+        else:
+            assign_material(assign_to, mat, cfg=cfg, target_slot=target_slot)
+    return mat
+
+
+def _new_principled_material(
+    name: str, texture_set: Dict[str, str], normal_space: str
+) -> bpy.types.Material:
     mat = bpy.data.materials.new(name=name[:60] or "UAL_Material")
     mat.use_nodes = True
     nodes = mat.node_tree.nodes
@@ -208,7 +321,6 @@ def build_principled_material(
     from .texture_match import expand_packed_maps_in_texture_set
 
     expand_packed_maps_in_texture_set(expand)
-    normal_space = str(((cfg or {}).get("import") or {}).get("normal_map_space") or "OPENGL")
 
     # One Image Texture per filepath (shared ORM)
     tex_by_path: Dict[str, Any] = {}
@@ -246,7 +358,7 @@ def build_principled_material(
             links.new(albedo_tex.outputs["Color"], bsdf.inputs["Base Color"])
             # Cutout alpha baked into albedo when no separate opacity map
             if not expand.get("opacity") and "Alpha" in albedo_tex.outputs and "Alpha" in bsdf.inputs:
-                if getattr(albedo_tex.image, "channels", 0) == 4:
+                if _has_alpha(albedo_tex.image):
                     links.new(albedo_tex.outputs["Alpha"], bsdf.inputs["Alpha"])
                     try:
                         mat.blend_method = "HASHED"
@@ -254,9 +366,6 @@ def build_principled_material(
                         pass
 
     # --- 2. Roughness / Metallic / Transmission / Sheen (ORM may share one file) ---
-    # translucency fills Transmission only when no dedicated transmission map
-    if expand.get("translucency") and not expand.get("transmission"):
-        expand["transmission"] = expand["translucency"]
     for channel, socket in (
         ("roughness", "Roughness"),
         ("metalness", "Metallic"),
@@ -276,6 +385,11 @@ def build_principled_material(
             # Soft cloth default when only a weight map is present
             if not bsdf.inputs["Sheen Roughness"].is_linked:
                 bsdf.inputs["Sheen Roughness"].default_value = 0.5
+
+    if expand.get("gloss") and not expand.get("roughness"):
+        tex = tex_for(expand["gloss"], "Non-Color", "gloss")
+        if tex is not None:
+            _wire_gloss(nodes, links, bsdf, tex, packed_channel_letter(expand, "gloss", expand["gloss"]))
 
     # --- 3. Specular ---
     if expand.get("specular"):
@@ -299,7 +413,9 @@ def build_principled_material(
                 links,
                 bsdf,
                 tex,
-                normal_map_space=normal_space,
+                normal_map_space=(
+                    "DIRECTX" if normal_map_is_directx(expand["normal"], normal_space) else "OPENGL"
+                ),
                 location=(-200, tex.location[1]),
             )
 
@@ -331,6 +447,13 @@ def build_principled_material(
         tex = tex_for(expand["opacity"], "Non-Color", "opacity")
         if tex is not None:
             _wire_opacity(nodes, links, mat, bsdf, tex)
+
+    # --- 6b. Light through leaves (after colour, normal and alpha are linked) ---
+    if expand.get("translucency") and not expand.get("transmission"):
+        tex = tex_for(expand["translucency"], "Non-Color", "translucency")
+        if tex is not None:
+            letter = packed_channel_letter(expand, "translucency", expand["translucency"])
+            _wire_translucency(nodes, links, bsdf, out, tex, letter)
 
     # --- 7. Emission ---
     if expand.get("emissive"):
@@ -368,12 +491,6 @@ def build_principled_material(
                 mat.displacement_method = "BOTH"
             except Exception:
                 pass
-
-    if assign_to is not None:
-        if isinstance(assign_to, (list, tuple)):
-            assign_material_to_objects(assign_to, mat, cfg=cfg, target_slot=target_slot)
-        else:
-            assign_material(assign_to, mat, cfg=cfg, target_slot=target_slot)
     return mat
 
 
@@ -401,6 +518,29 @@ def material_slot_from_face(obj, face_index: Optional[int]) -> int:
     return 0
 
 
+def give_material(obj, slot: int, mat, *, all_copies: bool = False) -> None:
+    """Put a material in one slot of this object only, or of every copy of its mesh.
+
+    Copies share one mesh, and that is where Blender keeps materials by default.
+    ``link = OBJECT`` stores it on the object, so the mesh can stay shared.
+    """
+    data = obj.data
+    while len(data.materials) <= slot:
+        data.materials.append(None)
+    if all_copies:
+        data.materials[slot] = mat
+        for other in bpy.data.objects:
+            if other.data == data and other.material_slots[slot].link == "OBJECT":
+                other.material_slots[slot].link = "DATA"
+        return
+    own = obj.material_slots[slot]
+    if data.users > 1 or own.link == "OBJECT":
+        own.link = "OBJECT"
+        own.material = mat
+    else:
+        data.materials[slot] = mat
+
+
 def assign_material(
     obj,
     mat: bpy.types.Material,
@@ -415,12 +555,10 @@ def assign_material(
     if not hasattr(data, "materials"):
         return
     ensure_object_uvs(obj, cfg=cfg)
+    all_copies = bool(((cfg or {}).get("import") or {}).get("material_on_all_copies", False))
     if all_slots:
-        if not data.materials:
-            data.materials.append(mat)
-        else:
-            for index in range(len(data.materials)):
-                data.materials[index] = mat
+        for index in range(max(1, len(data.materials))):
+            give_material(obj, index, mat, all_copies=all_copies)
         try:
             if hasattr(obj, "active_material_index"):
                 obj.active_material_index = 0
@@ -428,9 +566,7 @@ def assign_material(
             pass
         return
     slot = max(0, int(target_slot or 0))
-    while len(data.materials) <= slot:
-        data.materials.append(None)
-    data.materials[slot] = mat
+    give_material(obj, slot, mat, all_copies=all_copies)
     try:
         if hasattr(obj, "active_material_index"):
             obj.active_material_index = slot
@@ -509,6 +645,48 @@ def ensure_object_uvs(obj, *, cfg: Optional[dict] = None) -> None:
             pass
 
 
+def material_has_images(mat) -> bool:
+    """True when the importer gave this material textures that really load."""
+    tree = getattr(mat, "node_tree", None)
+    for node in getattr(tree, "nodes", None) or ():
+        image = getattr(node, "image", None)
+        if getattr(node, "type", "") != "TEX_IMAGE" or image is None:
+            continue
+        if image.packed_file or os.path.isfile(
+            bpy.path.abspath(image.filepath, library=image.library).replace("<UDIM>", "1001")
+        ):
+            return True
+    return False
+
+
+def replace_materials(objects, new_for, *, cfg: Optional[dict] = None) -> None:
+    """Swap materials slot by slot: ``new_for(old, object name)`` or None to keep it."""
+    from .megascans_billboard import filter_alive_objects
+
+    done = set()
+    for obj in filter_alive_objects(objects):
+        data = getattr(obj, "data", None)
+        if getattr(obj, "type", "") not in {"MESH", "CURVE", "SURFACE", "META", "FONT"}:
+            continue
+        if not hasattr(data, "materials") or (obj.type, data.name) in done:
+            continue
+        done.add((obj.type, data.name))  # shared meshes only once
+        changed = False
+        if not data.materials:
+            mat = new_for(None, obj.name)
+            if mat is not None:
+                data.materials.append(mat)
+                changed = True
+        else:
+            for index, old in enumerate(list(data.materials)):
+                mat = new_for(old, obj.name)
+                if mat is not None:
+                    data.materials[index] = mat
+                    changed = True
+        if changed:
+            ensure_object_uvs(obj, cfg=cfg)
+
+
 def build_from_folder(
     folder: str,
     *,
@@ -522,12 +700,7 @@ def build_from_folder(
         if profile == "auto":
             profile = None
     normal_space = str(((cfg or {}).get("import") or {}).get("normal_map_space") or "OPENGL")
-    tex_set, _audit = prepare_import_texture_set(
-        folder,
-        profile=profile,
-        normal_map_space=normal_space,
-    )
-    name = os.path.basename(folder.rstrip("\\/")) or "UAL_Material"
+    tex_set, name = material_texture_set(folder, profile=profile, normal_map_space=normal_space)
     return build_principled_material(
         name,
         tex_set,
@@ -535,3 +708,31 @@ def build_from_folder(
         target_slot=target_slot,
         cfg=cfg,
     )
+
+
+def material_texture_set(path: str, *, profile: Optional[str] = None, normal_map_space="OPENGL"):
+    """``(maps, name)`` of one material: a whole folder, or one texture and its siblings."""
+    if os.path.isfile(path):
+        files = texture_set_of_file(path)
+        maps, _audit = prepare_import_texture_set(
+            files, profile=profile, normal_map_space=normal_map_space
+        )
+        name = os.path.splitext(os.path.basename(path))[0]
+        if len(files) == 1 or not maps.get("albedo"):
+            plain = next((f for f in files if not _is_known_map(f)), "")
+            if plain:
+                maps["albedo"] = plain  # "wood.jpg" beside "wood_normal.jpg", or on its own
+            elif len(files) == 1 and "metalness" in maps and not maps.get("roughness"):
+                maps = {"albedo": path}  # "rusty_metal.jpg" alone is a picture of metal
+        return maps, name
+    name = os.path.basename(path.rstrip("\\/")) or "UAL_Material"
+    sets = group_texture_files(_iter_texture_files(path))
+    files = next(iter(sets.values()), None)
+    maps, _audit = prepare_import_texture_set(
+        files or path, profile=profile, search_roots=[path], normal_map_space=normal_map_space
+    )
+    return maps, name
+
+
+def _is_known_map(path: str) -> bool:
+    return bool(classify_maps([path])[0][2])

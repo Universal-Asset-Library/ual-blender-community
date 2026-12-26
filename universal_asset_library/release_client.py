@@ -17,7 +17,7 @@ from .release_manifest import (
     evaluate_update_manifest,
     resolve_require_signed_update_check,
 )
-from .ui_strings import ADDON_VERSION
+from .ui_strings import ADDON_VERSION, friendly_error
 
 PRODUCT_SLUG = "blender"
 CHANNELS = ("stable", "beta")
@@ -128,7 +128,8 @@ def parse_check_response(
     download_available = bool(payload.get("downloadAvailable"))
     force_update = bool(payload.get("forceUpdate"))
     message = str(payload.get("message") or "").strip()
-    notes = str(payload.get("releaseNotes") or "").strip()
+    release = payload.get("release") if isinstance(payload.get("release"), dict) else {}
+    notes = str(payload.get("releaseNotes") or release.get("notes") or "").strip()
     from .update_installer import extract_artifact_info
 
     artifact = extract_artifact_info(payload)
@@ -275,7 +276,7 @@ def check_for_update(
             update_available=False,
             download_available=False,
             force_update=False,
-            message=f"Update check failed: {exc}",
+            message=f"Update check failed. {friendly_error(exc)}",
             release_notes="",
             download_page_url=download_page_url(base),
             ok=False,

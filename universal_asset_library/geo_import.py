@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from typing import List, Optional
 
@@ -191,7 +192,7 @@ def _scale_group(objects: List[bpy.types.Object], factor: float) -> None:
         _transform_group(objects, placement_matrix(origin, origin, scale=factor))
 
 
-def _group_size(objects: List[bpy.types.Object]):
+def group_size(objects: List[bpy.types.Object]):
     """World-space ``(x, y, z)`` size of the whole import, or ``None``."""
     _update_view_layer()
     corners = world_bbox_corners(objects)
@@ -214,7 +215,7 @@ def apply_import_transforms(objects: List[bpy.types.Object], cfg: dict) -> None:
     elif imp.get("normalize_scale"):
         target = 1.0
     if target:
-        size = _group_size(objects)
+        size = group_size(objects)
         if size and max(size) > 1e-6:
             _scale_group(objects, target / max(size))
     # Legacy pref: snap floor to Z=0 without XY centering (full origin placement is separate)
@@ -281,7 +282,7 @@ def placement_anchor(objects: List[bpy.types.Object], *, snap_base: bool = True)
 
 def footprint_radius(objects: List[bpy.types.Object]) -> float:
     """Half of the asset's widest horizontal side (0 when it has no meshes)."""
-    size = _group_size(objects)
+    size = group_size(objects)
     return max(size[0], size[1]) * 0.5 if size else 0.0
 
 
@@ -304,6 +305,105 @@ def place_objects_at(
     _update_view_layer()
     anchor = placement_anchor(objects, snap_base=snap_base)
     _transform_group(objects, placement_matrix(tuple(anchor), tuple(location), normal, spin))
+
+
+def _shape_samples(obj):
+    """World-space points covering a mesh: its vertices, plus its faces when low-poly."""
+    import numpy as np
+
+    mesh = obj.data
+    co = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
+    mesh.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+    if len(co) < 5000 and len(mesh.polygons):
+        # A plank has 8 corners and nothing in between to rest on
+        mesh.calc_loop_triangles()
+        tris = np.empty(len(mesh.loop_triangles) * 3, dtype=np.int32)
+        mesh.loop_triangles.foreach_get("vertices", tris)
+        a, b, c = (co[tris.reshape(-1, 3)[:, i]] for i in range(3))
+        area = np.linalg.norm(np.cross(b - a, c - a), axis=1)
+        if area.sum() > 0.0:
+            rng = np.random.default_rng(0)  # the same drop always settles the same way
+            pick = rng.choice(len(area), 6000, p=area / area.sum())
+            u, v = rng.random((2, 6000, 1), dtype=np.float32)
+            flip = u + v > 1.0
+            u, v = np.where(flip, 1.0 - u, u), np.where(flip, 1.0 - v, v)
+            inside = a[pick] + u * (b[pick] - a[pick]) + v * (c[pick] - a[pick])
+            co = np.concatenate([co, inside])
+    co = co[:: max(1, len(co) // 50_000)]  # plenty for contact points
+    world = np.array(obj.matrix_world, dtype=np.float64)
+    return co @ world[:3, :3].T + world[:3, 3]
+
+
+def contact_points(objects: List[bpy.types.Object], *, directions: int = 96, cells: int = 4):
+    """``(few, many)`` world-space points where the asset can touch something.
+
+    Its outline from every direction plus the outermost point of each cell of a
+    grid on all six sides, so the cost does not depend on how detailed the mesh is.
+    """
+    import numpy as np
+
+    chunks = [
+        _shape_samples(obj)
+        for obj in filter_alive_objects(objects)
+        if getattr(obj, "type", "") == "MESH" and len(obj.data.vertices)
+    ]
+    if not chunks:
+        return [], []
+    verts = np.concatenate(chunks)
+    # Relative to the middle: far from the origin, rounding would hide the shape
+    local = (verts - verts.mean(axis=0)).astype(np.float32)
+    low, size = local.min(axis=0), np.maximum(np.ptp(local, axis=0), 1e-9)
+
+    def pick(directions: int, cells: int) -> list:
+        i = np.arange(directions)
+        z = 1.0 - (2.0 * i + 1.0) / directions
+        r = np.sqrt(1.0 - z * z)
+        turn = i * math.pi * (3.0 - math.sqrt(5.0))
+        dirs = np.stack([r * np.cos(turn), r * np.sin(turn), z], axis=1).astype(np.float32)
+        chosen = [np.argmax(dirs @ local.T, axis=1)]
+        grid = np.minimum(((local - low) / size * cells).astype(int), cells - 1)
+        for axis in range(3):
+            cell = grid[:, (axis + 1) % 3] * cells + grid[:, (axis + 2) % 3]
+            order = np.lexsort((local[:, axis], cell))
+            first = np.unique(cell[order], return_index=True)[1]
+            last = np.append(first[1:], len(order)) - 1
+            chosen += [order[first], order[last]]
+        return [tuple(float(c) for c in v) for v in verts[np.unique(np.concatenate(chosen))]]
+
+    return pick(directions, cells), pick(256, 16)
+
+
+def root_matrices(objects: List[bpy.types.Object]) -> dict:
+    """World matrix of every top-level object, by name."""
+    _update_view_layer()
+    return {root.name: root.matrix_world.copy() for root in _import_roots(objects)}
+
+
+def duplicate_import(objects: List[bpy.types.Object]) -> List[bpy.types.Object]:
+    """Linked copy of a whole import: same meshes and materials, so it costs no memory."""
+    originals = filter_alive_objects(objects)
+    copies = {obj: obj.copy() for obj in originals}
+    for obj, copy in copies.items():
+        if obj.parent in copies:
+            copy.parent = copies[obj.parent]
+            copy.matrix_parent_inverse = obj.matrix_parent_inverse
+        for modifier in copy.modifiers:
+            if getattr(modifier, "object", None) in copies:  # its own rig, not the first one's
+                modifier.object = copies[modifier.object]
+        for collection in obj.users_collection or (bpy.context.scene.collection,):
+            collection.objects.link(copy)
+    return list(copies.values())
+
+
+def move_roots(objects: List[bpy.types.Object], start: dict, matrix) -> None:
+    """Put the import at ``matrix`` relative to its ``root_matrices`` in ``start``."""
+    from mathutils import Matrix
+
+    matrix = Matrix(matrix)
+    for root in _import_roots(objects):
+        if root.name in start:
+            root.matrix_world = matrix @ start[root.name]
 
 
 def place_at_world_origin(objects: List[bpy.types.Object], *, snap_base: bool = True) -> None:
@@ -331,7 +431,24 @@ def import_hdri(path: str) -> Optional[bpy.types.World]:
     if not os.path.isfile(path):
         raise FileNotFoundError(path)
 
-    world = bpy.data.worlds.new(os.path.splitext(os.path.basename(path))[0][:60])
+    try:
+        image = bpy.data.images.load(path, check_existing=True)
+    except RuntimeError as exc:
+        raise RuntimeError(f"Failed to load HDRI: {exc}") from exc
+    try:
+        image.alpha_mode = "PREMUL"
+    except Exception:
+        pass
+    _apply_hdri_colorspace(image)
+
+    name = os.path.splitext(os.path.basename(path))[0][:60]
+    scene = getattr(bpy.context, "scene", None)
+    world = _swap_world_image(scene, image, name)
+    if world is not None:
+        _use_world(scene, world)
+        return world
+
+    world = bpy.data.worlds.new(name)
     world.use_nodes = True
     tree = world.node_tree
     if tree is None:
@@ -375,17 +492,8 @@ def import_hdri(path: str) -> Optional[bpy.types.World]:
         except Exception:
             pass
 
-        try:
-            image = bpy.data.images.load(path, check_existing=True)
-        except RuntimeError as exc:
-            raise RuntimeError(f"Failed to load HDRI: {exc}") from exc
+        env.name, mapping.name, bg.name = _HDRI_NODE, _TURN_NODE, _LIGHT_NODE
         env.image = image
-        try:
-            image.alpha_mode = "PREMUL"
-        except Exception:
-            pass
-        _apply_hdri_colorspace(image)
-
         for src_key, src_sock, dst_key, dst_sock in HDRI_LINKS:
             src = created[src_key].outputs.get(src_sock)
             dst = created[dst_key].inputs.get(dst_sock)
@@ -401,11 +509,93 @@ def import_hdri(path: str) -> Optional[bpy.types.World]:
             pass
         raise
 
-    scene = getattr(bpy.context, "scene", None)
-    if scene is not None:
+    world[_HDRI_TAG] = world.name
+    _use_world(scene, world)
+    return world
+
+
+_HDRI_TAG, _PREVIOUS, _SETTINGS = "ual_hdri", "ual_previous_world", "ual_hdri_settings"
+_HDRI_NODE, _TURN_NODE, _LIGHT_NODE = "UAL HDRI", "UAL HDRI Mapping", "UAL HDRI Light"
+
+
+def previous_world(scene) -> Optional[bpy.types.World]:
+    """The world that was active before the last HDRI (or restore)."""
+    world = scene.get(_PREVIOUS) if scene is not None else None
+    return world if isinstance(world, bpy.types.World) and world != scene.world else None
+
+
+def restore_previous_world(scene) -> Optional[bpy.types.World]:
+    """Swap back; a second call returns to the HDRI."""
+    world = previous_world(scene)
+    if world is not None:
+        _use_world(scene, world)
+    return world
+
+
+def _use_world(scene, world) -> None:
+    if scene is not None and scene.world != world:
+        old = scene.world
+        if old is not None:
+            if old.library is None and not _is_plain_hdri(old):
+                old.use_fake_user = True  # Blender drops unused worlds when it saves
+            scene[_PREVIOUS] = old
         scene.world = world
     _enable_viewport_scene_world()
-    return world
+
+
+def _is_plain_hdri(world) -> bool:
+    """Made by UAL and not renamed, animated or extended: safe to use for the next HDRI."""
+    tree = world.node_tree
+    if tree is None or world.library is not None or world.get(_HDRI_TAG) != world.name:
+        return False
+    names = {node.name for node in tree.nodes}
+    return (
+        len(names) == 5
+        and {_HDRI_NODE, _TURN_NODE, _LIGHT_NODE} <= names
+        and tree.nodes[_HDRI_NODE].outputs["Color"].is_linked
+        and not world.animation_data
+        and not tree.animation_data
+    )
+
+
+def _hdri_settings(world) -> list:
+    turn, light = world.node_tree.nodes[_TURN_NODE], world.node_tree.nodes[_LIGHT_NODE]
+    return [
+        *(float(v) for key in ("Location", "Rotation", "Scale") for v in turn.inputs[key].default_value),
+        float(light.inputs["Strength"].default_value),
+    ]
+
+
+def _apply_hdri_settings(world, values) -> None:
+    turn, light = world.node_tree.nodes[_TURN_NODE], world.node_tree.nodes[_LIGHT_NODE]
+    for index, key in enumerate(("Location", "Rotation", "Scale")):
+        turn.inputs[key].default_value = values[index * 3 : index * 3 + 3]
+    light.inputs["Strength"].default_value = values[9]
+
+
+def _swap_world_image(scene, image, name: str) -> Optional[bpy.types.World]:
+    """Show another HDRI in the world UAL made, so trying ten does not leave ten worlds.
+
+    Sun position and brightness differ per HDRI, so each starts clean. What the
+    artist set for one is kept on its image and returns when it is dropped again.
+    """
+    for world in (scene.world, previous_world(scene)) if scene is not None else ():
+        if world is None or not _is_plain_hdri(world):
+            continue
+        env = world.node_tree.nodes[_HDRI_NODE]
+        if env.image == image:
+            return world
+        if env.image is not None:
+            env.image[_SETTINGS] = _hdri_settings(world)
+        if any(other != scene and other.world == world for other in bpy.data.scenes):
+            world = world.copy()  # another scene keeps its light
+        world.node_tree.nodes[_HDRI_NODE].image = image
+        saved = list(image.get(_SETTINGS) or ())
+        _apply_hdri_settings(world, saved if len(saved) == 10 else [0.0] * 6 + [1.0] * 4)
+        world.name = name
+        world[_HDRI_TAG] = world.name
+        return world
+    return None
 
 
 def _apply_hdri_colorspace(image) -> str:

@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import bpy
 from bpy.props import (
-    BoolProperty,
     CollectionProperty,
     EnumProperty,
     IntProperty,
@@ -142,14 +141,6 @@ def register() -> None:
         type=bpy.types.Collection,
         update=_update_pick_coll_b,
     )
-    S.ual_blend_blend_normals = BoolProperty(
-        name="Blend Normals",
-        description=(
-            "Transfer custom normals from source onto targets "
-            "(proximity-weighted DATA_TRANSFER — Blendit-aligned)"
-        ),
-        default=True,
-    )
 
 
 def unregister() -> None:
@@ -169,7 +160,7 @@ def unregister() -> None:
         "ual_blend_live_noise_scale",
         "ual_blend_live_noise_amount",
         "ual_blend_transfer_uv",  # legacy — delete if present
-        "ual_blend_blend_normals",
+        "ual_blend_blend_normals",  # now one add-on preference
     ):
         if hasattr(S, attr):
             delattr(S, attr)

@@ -13,6 +13,8 @@ from typing import Any, Dict, Iterable, List, Optional
 
 import bpy
 
+from ..material_builder import give_material
+
 from . import constants as C
 
 
@@ -278,7 +280,12 @@ def apply_sets_blend(
             obj.data.materials.append(nm)
 
         ok_mat = False
-        for slot in obj.material_slots:
+        for index, slot in enumerate(obj.material_slots):
+            if _material_used_by_other_sets(slot.material, obj):
+                # Another object blends this material with its own donor
+                own = slot.material.copy()
+                mat_mod.remove_sets_shader_blend(own)
+                give_material(obj, index, own)
             if slot.material and mat_mod.ensure_sets_shader_blend(
                 slot.material, donor_mat, C.SETS_MASK_ATTR
             ):

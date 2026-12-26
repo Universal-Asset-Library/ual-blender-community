@@ -9,7 +9,8 @@ Material assignment follows BlenderKit's selected / drop-target pattern: when
 or onto selected mesh objects (UV automap via ``material_import_automap``).
 
 Online mesh packages (Poly Haven, Fab, …): after geo import, sidecar PBR maps
-are detected and a Principled BSDF is built so Base Color + all maps connect.
+are used for materials the file itself did not bring; materials that already have
+working textures are kept.
 """
 
 from __future__ import annotations
@@ -22,10 +23,12 @@ import bpy
 from . import collection_org
 from . import geo_import
 from . import material_builder
-from .indexer import file_extension, resolve_asset_type
+from . import material_reuse
+from .indexer import TEXTURE_EXT, file_extension, resolve_asset_type
 from .mesh_resolve import resolve_mesh_file
 from .texture_match import (
-    find_sidecar_texture_folders,
+    family_name,
+    find_mesh_texture_sets,
     prepare_import_texture_set,
     texture_set_ready_for_principled,
 )
@@ -87,40 +90,93 @@ def _naming_profile(cfg: Dict[str, Any]) -> Optional[str]:
     return None if profile == "auto" else profile
 
 
-def _build_sidecar_material(path: str, cfg: Dict[str, Any]):
-    """Detect PBR maps beside an online/local mesh and build Principled."""
+# These files carry complete materials; FBX / OBJ often only name a colour map
+_SELF_CONTAINED = {".gltf", ".glb", ".usd", ".usda", ".usdc", ".usdz"}
+
+
+def _sidecar_texture_sets(path: str, cfg: Dict[str, Any]) -> Dict[str, Dict[str, str]]:
+    """PBR maps per material found with an online/local mesh: ``{set name: maps}``."""
     try:
         mesh_file = resolve_mesh_file(path)
     except Exception:
-        mesh_file = path if os.path.isfile(path) else path
-    # Probe every likely textures folder (package root + parents)
-    candidates: List[str] = []
-    for base in (mesh_file, path):
-        for folder in find_sidecar_texture_folders(base):
-            if folder not in candidates:
-                candidates.append(folder)
-    profile = _naming_profile(cfg)
+        mesh_file = path
     normal_space = str((cfg.get("import") or {}).get("normal_map_space") or "OPENGL")
-    best_maps = None
-    best_audit = None
-    for candidate in candidates:
-        maps, audit = prepare_import_texture_set(
-            candidate,
-            profile=profile,
-            # Do not stem-filter: Online Downloads packages are already per-asset folders.
-            mesh_path=None,
-            search_roots=candidates,
-            normal_map_space=normal_space,
+    out: Dict[str, Dict[str, str]] = {}
+    for family, files in find_mesh_texture_sets(path, mesh_file).items():
+        maps, _audit = prepare_import_texture_set(
+            files, profile=_naming_profile(cfg), normal_map_space=normal_space
         )
         if texture_set_ready_for_principled(maps):
-            # Prefer sets that include albedo (Base Color)
-            if maps.get("albedo"):
-                return maps, audit
-            if best_maps is None:
-                best_maps, best_audit = maps, audit
-    if best_maps is not None:
-        return best_maps, best_audit
-    return None, None
+            out[family] = {k: v for k, v in maps.items() if v}
+    return out
+
+
+def _best_set(names: List[str], sets: Dict[str, Dict[str, str]]) -> str:
+    """Texture set whose name fits a material or object best; ``""`` when unclear."""
+    keys = [k.split("_") for k in sets]
+    # Words every set shares ("brass_candleholders_…") do not tell them apart
+    common = set(keys[0]).intersection(*keys[1:]) if len(keys) > 1 else set()
+    for name in names:
+        words = set(family_name(name).split("_"))
+        scores = []
+        for family in sets:
+            own = set(family.split("_"))
+            special = own - common
+            hit = len(words & special)
+            exact = words == own or (not special and not (words - common))
+            scores.append((2.0 if exact else hit / (len(special | (words - common)) or 1), family))
+        scores.sort(reverse=True)
+        if scores[0][0] > 0 and (len(scores) == 1 or scores[0][0] > scores[1][0]):
+            return scores[0][1]
+    return ""
+
+
+def _apply_sidecar_materials(path: str, objects: List, cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Build materials from map files where the importer did not bring good ones."""
+    mats = []
+    for obj in objects:
+        for mat in getattr(getattr(obj, "data", None), "materials", None) or ():
+            if mat is not None and mat not in mats:
+                mats.append(mat)
+    textured = [m for m in mats if material_builder.material_has_images(m)]
+    try:
+        ext = file_extension(resolve_mesh_file(path))
+    except Exception:
+        ext = file_extension(path)
+    if textured and (ext in _SELF_CONTAINED or len(mats) > 1 and len(textured) == len(mats)):
+        return {}
+    sets = _sidecar_texture_sets(path, cfg)
+    if not sets:
+        return {}
+    built: Dict[str, Any] = {}
+
+    def build(family: str):
+        if family not in built:
+            built[family] = material_builder.build_principled_material(
+                family if len(sets) > 1 else os.path.splitext(os.path.basename(path))[0],
+                sets[family],
+                cfg=cfg,
+            )
+        return built[family]
+
+    def new_for(old, object_name: str):
+        if old is not None and len(mats) > 1 and old in textured:
+            return None
+        if len(sets) == 1:
+            # A plain part (glass, chrome) next to textured ones is meant to be plain
+            return None if textured and len(mats) > 1 else build(next(iter(sets)))
+        family = _best_set([old.name] if old is not None else [], sets)
+        if not family and not (old is not None and old in textured):
+            family = _best_set([object_name], sets)
+            if not family and len(mats) <= 1:
+                family = next(iter(sets))
+        return build(family) if family else None
+
+    material_builder.replace_materials(objects, new_for, cfg=cfg)
+    if not built:
+        return {}
+    family = next(iter(built))
+    return {"material": built[family], "maps": sets[family]}
 
 
 def perform_typed_import(
@@ -159,6 +215,7 @@ def perform_typed_import(
     result["target_slot"] = slot
 
     if atype == "mesh":
+        before = material_reuse.names_before_import()
         objects = geo_import.import_mesh(path)
         geo_import.maybe_apply_fab_scale(path, objects, cfg)
         # Must keep return value: strip deletes LOD2/billboard RNA (plant packs).
@@ -169,22 +226,20 @@ def perform_typed_import(
             geo_import.place_at_world_origin(objects, snap_base=True)
         if bool((cfg.get("import") or {}).get("organize_into_collection", True)):
             coll_name = collection_org.resolve_asset_collection_name(asset_name, path)
-            coll = collection_org.organize_imported_objects(objects, name=coll_name)
+            imp = cfg.get("import") or {}
+            coll = collection_org.organize_imported_objects(
+                objects,
+                name=coll_name,
+                path=path,
+                group=bool(imp.get("group_in_ual_collection", True)),
+                color=bool(imp.get("color_collections", True)),
+            )
             result["collection"] = coll
         result["objects"] = objects
-        maps, _audit = _build_sidecar_material(path, cfg)
-        if maps:
-            result["maps"] = {k: v for k, v in maps.items() if v}
-            mat = material_builder.build_principled_material(
-                os.path.splitext(os.path.basename(path))[0] or "UAL_Mesh",
-                maps,
-                cfg=cfg,
-            )
-            result["material"] = mat
-            # Replace all slots on imported meshes so glTF embeds don't hide UAL maps
-            material_builder.assign_material_to_objects(
-                objects, mat, cfg=cfg, target_slot=0, all_slots=True
-            )
+        result.update(_apply_sidecar_materials(path, objects, cfg))
+        mat = result["material"]
+        material_reuse.merge_imported(resolve_mesh_file(path), objects, before, keep=mat)
+        if mat is not None:
             if apply_selected:
                 extras = [
                     o
@@ -198,11 +253,14 @@ def perform_typed_import(
         return result
 
     if atype in ("material_set", "texture"):
-        # .mtlx (GPUOpen) → scan the package folder for sibling image maps
-        folder = path if os.path.isdir(path) else os.path.dirname(path)
+        # .mtlx (GPUOpen) → scan the package folder for sibling image maps;
+        # one texture → only the maps that belong to it
+        source = path
+        if os.path.isfile(path) and file_extension(path) not in TEXTURE_EXT:
+            source = os.path.dirname(path)
         targets = _resolve_material_targets(apply_selected, target_object)
         mat = material_builder.build_from_folder(
-            folder,
+            source,
             assign_to=(targets if targets else None),
             target_slot=slot,
             cfg=cfg,
@@ -210,7 +268,9 @@ def perform_typed_import(
         result["material"] = mat
         # Surface which maps were used (for status / debug)
         try:
-            maps, _ = prepare_import_texture_set(folder, profile=_naming_profile(cfg))
+            maps, _ = material_builder.material_texture_set(
+                source, profile=_naming_profile(cfg)
+            )
             result["maps"] = {k: v for k, v in maps.items() if v}
         except Exception:
             pass

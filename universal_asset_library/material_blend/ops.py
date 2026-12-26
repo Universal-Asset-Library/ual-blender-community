@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import bpy
 
+from ..material_builder import give_material
+
 from . import constants as C
 from . import materials as mat_mod
 from . import modifiers as mod_mod
@@ -70,10 +72,7 @@ def _seed_source_distances(source: bpy.types.Object) -> None:
         cfg = preferences.prefs_to_config()
         imp = cfg.get("import") or {}
         source.ual_blend.blend_max = float(
-            imp.get("material_blend_max_distance", source.ual_blend.blend_max) or 1.0
-        )
-        source.ual_blend.blend_min = float(
-            imp.get("material_blend_min_distance", source.ual_blend.blend_min) or 1.0
+            imp.get("material_blend_max_distance", source.ual_blend.blend_max)
         )
     except Exception:
         pass
@@ -94,17 +93,14 @@ def _seed_target_noise(target: bpy.types.Object) -> None:
         cfg = preferences.prefs_to_config()
         imp = cfg.get("import") or {}
         if "material_blend_live_noise_scale" in imp:
-            st.blend_noise_scale = float(imp.get("material_blend_live_noise_scale") or 1.0)
+            st.blend_noise_scale = float(imp["material_blend_live_noise_scale"])
         if "material_blend_live_noise_amount" in imp:
-            st.blend_noise_amount = float(imp.get("material_blend_live_noise_amount") or 1.0)
+            st.blend_noise_amount = float(imp["material_blend_live_noise_amount"])
     except Exception:
         pass
 
 
 def _scene_blend_normals(context) -> bool:
-    scene = getattr(context, "scene", None)
-    if scene is not None and hasattr(scene, "ual_blend_blend_normals"):
-        return bool(scene.ual_blend_blend_normals)
     try:
         from .. import preferences
 
@@ -162,7 +158,7 @@ def _blend_target_with_source(
         )
         if blend_mat is None:
             continue
-        slot.material = blend_mat
+        give_material(target, i, blend_mat)
         blended_any = True
 
     if not blended_any:
@@ -183,7 +179,7 @@ def _blend_target_with_source(
         )
         if blend_mat is None:
             return False
-        target.material_slots[0].material = blend_mat
+        give_material(target, 0, blend_mat)
         blended_any = True
 
     mod_mod.create_proximity_stack(target, source)

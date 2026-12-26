@@ -621,7 +621,7 @@ def mint_signed_download(
             **payload,
         }
     except urllib.error.HTTPError as exc:
-        return {"success": False, "error": str(getattr(exc, "reason", None) or exc)}
+        return {"success": False, "error": _extract_json_error(exc) or f"HTTP {exc.code}"}
     except Exception as exc:  # noqa: BLE001
         return {"success": False, "error": str(exc)}
 
@@ -634,13 +634,23 @@ def fetch_library_backup_manifest(
     cfg: Optional[Dict[str, Any]],
     *,
     product_id: str = PRODUCT_ID,
-    timeout: float = 12.0,
+    revision: Optional[int] = None,
+    versions: bool = False,
+    timeout: float = 60.0,
 ) -> Dict[str, Any]:
+    """Newest cloud backup, one older ``revision``, or only the list of ``versions``.
+
+    A server without version support answers with the newest backup instead.
+    """
     api_base = api_base_from_config(cfg)
     if not api_base:
         return {"success": False, "error": "missing_api_base"}
     try:
         params = {"productId": product_id}
+        if versions:
+            params["versions"] = "1"
+        elif revision is not None:
+            params["revision"] = str(int(revision))
         if isinstance(cfg, dict):
             params["installationId"] = ensure_installation_id(cfg)
         url = "{}?{}".format(
@@ -649,7 +659,10 @@ def fetch_library_backup_manifest(
         )
         payload = _http_json(url, timeout=timeout, cfg=cfg)
         backup = payload.get("backup")
-        return {"success": True, "backup": backup if isinstance(backup, dict) else None}
+        result = {"success": True, "backup": backup if isinstance(backup, dict) else None}
+        if isinstance(payload.get("versions"), list):
+            result["versions"] = [v for v in payload["versions"] if isinstance(v, dict)]
+        return result
     except urllib.error.HTTPError as exc:
         return {
             "success": False,
@@ -665,7 +678,7 @@ def upload_library_backup_manifest(
     product_id: str = PRODUCT_ID,
     manifest: Dict[str, Any],
     expected_revision: Optional[int] = None,
-    timeout: float = 20.0,
+    timeout: float = 120.0,
 ) -> Dict[str, Any]:
     api_base = api_base_from_config(cfg)
     if not api_base:
@@ -731,6 +744,8 @@ def _extract_json_error(exc: urllib.error.HTTPError) -> str:
     """Try to pull a human-readable error from a JSON error response body."""
     try:
         raw = getattr(exc, "msg", "") or ""
+        if not raw.strip().startswith("{"):
+            raw = exc.read().decode("utf-8", errors="ignore")
         if raw.strip().startswith("{"):
             data = json.loads(raw)
             if isinstance(data, dict) and data.get("error"):

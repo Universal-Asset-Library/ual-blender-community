@@ -13,7 +13,7 @@ from __future__ import annotations
 bl_info = {
     "name": "Universal Asset Library",
     "author": "Universal Asset Library",
-    "version": (0, 3, 101),
+    "version": (0, 3, 102),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > UAL",
     "description": "Browse local and online assets; import meshes and PBR materials",
@@ -84,7 +84,7 @@ def register() -> None:
     ensure_pro_ui_registered()
     drag_drop.register()
     tasks_queue.register()
-    preferences.ensure_storage_defaults()
+    preferences.ensure_storage_defaults(load_saved=True)
     try:
         from . import entitlement_client
 
@@ -95,6 +95,7 @@ def register() -> None:
         from . import update_manager
 
         update_manager.maybe_schedule_update_check()
+        update_manager.register()
     except Exception:
         pass
     # Arm Online auto-search BEFORE restoring scope/source. Otherwise
@@ -151,6 +152,12 @@ def unregister() -> None:
 
     try:
         interaction_cancel.cancel_all_interactions(None, reason="unregister")
+    except Exception:
+        pass
+    try:
+        from . import update_manager
+
+        update_manager.unregister()
     except Exception:
         pass
     tasks_queue.unregister()

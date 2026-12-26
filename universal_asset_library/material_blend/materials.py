@@ -59,6 +59,11 @@ def _nodes_bounds(nodes) -> Tuple[Vector, Vector]:
     return Vector((min(xs), min(ys))), Vector((max(xs), max(ys)))
 
 
+def _socket_index(sockets, wanted) -> int:
+    """Position of a socket. Names repeat: Mix Shader has two "Shader", Math three "Value"."""
+    return [s.identifier for s in sockets].index(wanted.identifier)
+
+
 def _copy_node(src, to_nodes):
     dst = to_nodes.new(src.bl_idname)
     for prop in src.bl_rna.properties:
@@ -69,6 +74,11 @@ def _copy_node(src, to_nodes):
             setattr(dst, ident, getattr(src, ident))
         except Exception:
             pass
+    for index, socket in enumerate(src.inputs):
+        try:
+            dst.inputs[index].default_value = socket.default_value
+        except Exception:
+            pass  # shader sockets have no value
     # Color ramp elements
     if src.bl_idname == "ShaderNodeValToRGB" and hasattr(src, "color_ramp"):
         try:
@@ -126,13 +136,8 @@ def _clone_source_into(
         if fn is None or tn is None:
             continue
         try:
-            from_sock = fn.outputs.get(link.from_socket.name)
-            to_sock = tn.inputs.get(link.to_socket.name)
-            if from_sock is None or to_sock is None:
-                fi = list(link.from_node.outputs).index(link.from_socket)
-                ti = list(link.to_node.inputs).index(link.to_socket)
-                from_sock = fn.outputs[fi]
-                to_sock = tn.inputs[ti]
+            from_sock = fn.outputs[_socket_index(link.from_node.outputs, link.from_socket)]
+            to_sock = tn.inputs[_socket_index(link.to_node.inputs, link.to_socket)]
             dest_tree.links.new(from_sock, to_sock)
         except Exception:
             pass
@@ -638,8 +643,8 @@ def _copy_donor_surface(src_tree, dst_tree, prefix: str):
         if fn in old_to_new and tn in old_to_new:
             try:
                 dst_tree.links.new(
-                    old_to_new[fn].outputs[link.from_socket.name],
-                    old_to_new[tn].inputs[link.to_socket.name],
+                    old_to_new[fn].outputs[_socket_index(fn.outputs, link.from_socket)],
+                    old_to_new[tn].inputs[_socket_index(tn.inputs, link.to_socket)],
                 )
             except Exception:
                 pass

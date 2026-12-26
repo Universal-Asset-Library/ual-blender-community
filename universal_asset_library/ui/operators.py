@@ -1071,8 +1071,8 @@ class UAL_OT_restore_default_prefs(bpy.types.Operator):
     bl_idname = "ual.restore_default_prefs"
     bl_label = "Restore Default Settings"
     bl_description = (
-        "Reset UAL settings to their defaults. Library folders, cache, tokens and "
-        "favorites are kept"
+        "Reset UAL settings to their defaults, including which online sources are on and "
+        "the update channel. Library folders, cache, account, tokens and favorites are kept"
     )
     bl_options = {"REGISTER"}
 
@@ -1081,7 +1081,7 @@ class UAL_OT_restore_default_prefs(bpy.types.Operator):
             self,
             event,
             title="Restore Default Settings",
-            message="Library folders, cache, tokens and favorites are kept.",
+            message="Online sources and update channel reset too. Folders, account, tokens and favorites stay.",
             confirm_text="Restore Defaults",
         )
 
@@ -1092,64 +1092,71 @@ class UAL_OT_restore_default_prefs(bpy.types.Operator):
         secrets = {key: getattr(prefs, key) for key in preferences.RESTORE_PRESERVE_PREF_KEYS}
         prior = preferences.load_active_config()
         prior_favorites = list(prior.get("favorites") or [])
-        prefs.copy_to_library = True
-        prefs.keep_cache = False
-        prefs.thumb_size = 112
-        prefs.show_quick_setup = False
-        prefs.preferences_tab = "LIBRARY"
-        prefs.hover_preview_enabled = True
-        prefs.hover_preview_size = 320
-        prefs.hover_preview_delay_ms = 160
-        prefs.hover_preview_pin_enabled = True
-        prefs.index_downloads = True
-        prefs.auto_search_on_open = False
-        prefs.auto_open_asset_bar_on_search = False
-        prefs.hide_asset_bar_when_ual_sidebar = True
-        prefs.default_download_resolution = "2048"
-        prefs.apply_material_to_selected = True
-        prefs.material_import_automap = True
-        prefs.material_blend_max_distance = 1.0
-        prefs.material_blend_min_distance = 1.0
-        prefs.material_blend_live_noise_scale = 1.0
-        prefs.material_blend_live_noise_amount = 1.0
-        prefs.material_blend_blend_normals = True
-        prefs.strip_megascans_billboard_lods = True
-        prefs.fab_unit_scale_mode = "auto"
-        prefs.normal_map_space = "OPENGL"
-        prefs.texture_naming_profile = "auto"
-        prefs.normalize_scale = False
-        prefs.pivot_to_base = False
-        prefs.place_at_world_origin = True
-        prefs.drop_placement = "surface"
-        prefs.drop_align_to_surface = True
-        prefs.organize_into_collection = True
-        prefs.unit_scale = 1.0
-        prefs.match_size_on_import = False
-        prefs.match_size_target = 1.0
-        prefs.show_advanced_download = False
-        prefs.show_advanced_import = False
-        prefs.show_fab_cookie_fallback = False
-        prefs.show_cache_clear_details = False
-        prefs.show_online_diagnostics = False
-        prefs.show_all_online_sources = True
-        for sid in preferences.SOURCE_IDS:
-            prop = f"enable_{sid}"
-            # Sources that need a key are off by default — follow the declared default
-            setattr(prefs, prop, bool(prefs.bl_rna.properties[prop].default))
-        for key, value in secrets.items():
-            setattr(prefs, key, value)
-        if roots:
-            prefs.library_roots.clear()
-            for path in roots:
-                if path:
-                    item = prefs.library_roots.add()
-                    item.path = path
+        with preferences.pause_prefs_saves():
+            prefs.copy_to_library = True
+            prefs.keep_cache = False
+            prefs.thumb_size = 112
+            prefs.show_quick_setup = False
+            prefs.preferences_tab = "LIBRARY"
+            prefs.hover_preview_enabled = True
+            prefs.hover_preview_size = 320
+            prefs.hover_preview_delay_ms = 160
+            prefs.hover_preview_pin_enabled = True
+            prefs.index_downloads = True
+            prefs.auto_search_on_open = False
+            prefs.auto_open_asset_bar_on_search = False
+            prefs.hide_asset_bar_when_ual_sidebar = True
+            prefs.default_download_resolution = "2048"
+            prefs.apply_material_to_selected = True
+            prefs.material_import_automap = True
+            prefs.material_blend_max_distance = 1.0
+            prefs.material_blend_live_noise_scale = 1.0
+            prefs.material_blend_live_noise_amount = 1.0
+            prefs.material_blend_blend_normals = True
+            prefs.strip_megascans_billboard_lods = True
+            prefs.fab_unit_scale_mode = "auto"
+            prefs.normal_map_space = "OPENGL"
+            prefs.texture_naming_profile = "auto"
+            prefs.normalize_scale = False
+            prefs.pivot_to_base = False
+            prefs.place_at_world_origin = True
+            prefs.drop_placement = "surface"
+            prefs.drop_align_to_surface = True
+            prefs.drop_settle = False
+            prefs.scatter_random_size = True
+            prefs.scatter_random_rotation = True
+            prefs.scatter_size_variation = 0.35
+            prefs.organize_into_collection = True
+            prefs.group_in_ual_collection = True
+            prefs.color_collections = True
+            prefs.material_on_all_copies = False
+            prefs.unit_scale = 1.0
+            prefs.match_size_on_import = False
+            prefs.match_size_target = 1.0
+            prefs.show_advanced_download = False
+            prefs.show_advanced_import = False
+            prefs.show_fab_cookie_fallback = False
+            prefs.show_cache_clear_details = False
+            prefs.show_online_diagnostics = False
+            prefs.release_channel = "stable"
+            for sid in preferences.SOURCE_IDS:
+                prop = f"enable_{sid}"
+                # Sources that need a key are off by default — follow the declared default
+                setattr(prefs, prop, bool(prefs.bl_rna.properties[prop].default))
+            for key, value in secrets.items():
+                setattr(prefs, key, value)
+            if roots:
+                prefs.library_roots.clear()
+                for path in roots:
+                    if path:
+                        item = prefs.library_roots.add()
+                        item.path = path
         cfg = preferences.prefs_to_config()
         cfg["favorites"] = prior_favorites
         if isinstance(prior.get("epic_auth"), dict):
             cfg["epic_auth"] = prior["epic_auth"]
         preferences.save_prefs_config(cfg)
-        self.report({"INFO"}, "UAL preferences restored (roots, cache, tokens & favorites kept)")
+        self.report({"INFO"}, "Settings reset to defaults. Folders, account, tokens and favorites kept")
         return {"FINISHED"}
 
 
@@ -1451,6 +1458,28 @@ class UAL_OT_import_selected(bpy.types.Operator):
             pass
         _set_status(context, f"Imported {item.name}")
         self.report({"INFO"}, f"Imported {item.name}")
+        return {"FINISHED"}
+
+
+class UAL_OT_restore_previous_world(bpy.types.Operator):
+    bl_idname = "ual.restore_previous_world"
+    bl_label = "Previous World"
+    bl_description = "Go back to the world used before the last HDRI. Click again to return to the HDRI"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        from ..geo_import import previous_world
+
+        return previous_world(context.scene) is not None
+
+    def execute(self, context):
+        from ..geo_import import restore_previous_world
+
+        world = restore_previous_world(context.scene)
+        if world is None:
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"World: {world.name}")
         return {"FINISHED"}
 
 
@@ -1925,6 +1954,12 @@ def run_online_search(context, ui=None, *, report=None) -> set:
         return {"CANCELLED"}
     from ..search_text import normalize_search_query, search_fingerprint
 
+    if not preferences.enabled_source_ids():
+        off = "All online sources are off. Turn one on in Preferences > Online"
+        if report is not None:
+            report({"WARNING"}, off)
+        _set_status(context, off, ui=ui)
+        return {"CANCELLED"}
     source_id = ui.online_source
     query = normalize_search_query(_online_query_text(ui))
     cfg = _cfg()
@@ -2474,8 +2509,8 @@ class UAL_OT_online_download_import(bpy.types.Operator):
                     asset.metadata, res, fmt
                 )
                 if download_progress.is_cancelled(task_id):
-                    holder["cancelled"] = True
-                    return
+                    # Not "return": done() below must still free the download slot
+                    raise download_utils.DownloadCancelled("cancelled")
                 if copy_to_library and local:
                     download_progress.set_phase(task_id, "save", progress=90.0)
                     preview_src = ""
@@ -2600,17 +2635,6 @@ def _tag_redraw_preferences() -> None:
                     area.tag_redraw()
     except Exception:
         pass
-
-
-def _set_backup_cloud_status(message: str) -> None:
-    """Update Preferences cloud backup status line and redraw."""
-    text = (message or "").strip() or "Cloud: not fetched"
-    try:
-        prefs = preferences._get_prefs()
-        prefs.backup_cloud_status = text[:240]
-    except Exception:
-        return
-    _tag_redraw_preferences()
 
 
 def _run_platform_probe_background(context, *, report_op=None) -> None:
@@ -3089,6 +3113,13 @@ class UAL_OT_download_and_install_update(bpy.types.Operator):
 
         artifact_url = str(result.get("artifact_url") or "").strip()
         cfg = preferences.prefs_to_config()
+        pro = update_installer.running_package_flavor() == "pro"
+        if pro and not entitlement_client.account_ready_for_api(cfg):
+            self.report(
+                {"WARNING"},
+                "Connect your UAL API key in Preferences first. Pro updates need your account.",
+            )
+            return {"CANCELLED"}
         prefs = preferences._get_prefs()
         cache_dir = preferences.active_cache_dir(prefs)
         update_manager.set_installing(True)
@@ -3098,14 +3129,15 @@ class UAL_OT_download_and_install_update(bpy.types.Operator):
 
         def work():
             try:
-                url = artifact_url
+                # Pro packages are private: only the website can hand out a link, per account
+                url = "" if pro else artifact_url
                 sha = str(result.get("artifact_sha256") or "").strip() or None
                 filename = str(result.get("artifact_filename") or "").strip() or None
                 version = str(result.get("latest_version") or "").strip() or None
                 if not url and entitlement_client.account_ready_for_api(cfg):
                     minted = entitlement_client.mint_signed_download(
                         cfg,
-                        channel="stable",
+                        channel=str(result.get("channel") or "stable"),
                         version=version or "",
                     )
                     if not minted.get("success"):
@@ -3117,15 +3149,7 @@ class UAL_OT_download_and_install_update(bpy.types.Operator):
                     sha = str(minted.get("sha256") or "").strip() or sha
                     filename = str(minted.get("filename") or "").strip() or filename
                 if not url:
-                    page = result.get("download_page_url")
-                    if page:
-                        try:
-                            bpy.ops.ual.open_website("INVOKE_DEFAULT", url=str(page))
-                        except Exception:
-                            pass
-                    holder["error"] = (
-                        "No direct artifact URL — opened the Download page instead."
-                    )
+                    holder["error"] = "No download link for this update"
                     return
                 holder["result"] = update_installer.download_verify_and_apply(
                     artifact_url=url,
@@ -3137,26 +3161,113 @@ class UAL_OT_download_and_install_update(bpy.types.Operator):
             except Exception as exc:  # noqa: BLE001
                 holder["error"] = str(exc)
 
-            def done():
-                update_manager.set_installing(False)
-                if holder["error"]:
-                    msg = friendly_error(holder["error"])
-                    _set_status(context, msg)
-                    self.report({"WARNING"}, msg)
+        def done():
+            install = holder["result"]
+            ok = bool(install and install.ok and not install.files_failed)
+            if ok:
+                msg = f"UAL {result.get('latest_version')} installed. Restart Blender to use it."
+                update_manager.finish_install(version=str(result.get("latest_version") or ""))
+            else:
+                if install and install.files_failed:
+                    msg = "Some files were locked, so the update is incomplete. Try again."
                 else:
-                    install = holder["result"]
-                    msg = install.message
-                    level = {"INFO"} if install.ok else {"WARNING"}
-                    self.report(level, msg[:250])
-                    _set_status(context, msg)
-                    if install.ok:
-                        update_manager.set_summary(msg)
-                _tag_redraw_preferences()
-                _tag_redraw_all()
+                    msg = friendly_error(
+                        holder["error"] or (install.message if install else "Update failed")
+                    )
+                update_manager.finish_install(error=msg)
+            update_manager.set_summary(msg)
+            _set_status(context, msg)
+            _safe_report(self, {"INFO"} if ok else {"WARNING"}, msg)
+            _tag_redraw_preferences()
+            _tag_redraw_all()
+            update_manager.show_notice()
 
-            tasks_queue.add_task(done)
+        tasks_queue.run_in_background(work, on_done=done)
+        return {"FINISHED"}
 
-        tasks_queue.run_in_background(work)
+
+class UAL_OT_update_notice(bpy.types.Operator):
+    """See what is new and update UAL"""
+
+    bl_idname = "ual.update_notice"
+    bl_label = "UAL Update"
+    bl_options = {"INTERNAL"}
+
+    skip: bpy.props.BoolProperty(
+        name="Don't tell me about this version again",
+        description="You can still update from Preferences",
+        default=False,
+        options={"SKIP_SAVE"},
+    )
+
+    def invoke(self, context, event):
+        from .. import update_manager
+
+        state = update_manager.get_cached_state()
+        if state["installing"]:
+            self.report({"INFO"}, "Downloading the update…")
+            return {"CANCELLED"}
+        if state["installed_version"]:
+            title, button = "UAL Is Updated", "OK"
+        elif state["install_error"]:
+            title, button = "UAL Update Failed", "Try Again"
+        elif update_manager.update_install_offered(state):
+            title, button = "UAL Update Available", "Update Now"
+        else:
+            self.report({"INFO"}, state["summary"] or "UAL is up to date")
+            return {"CANCELLED"}
+        return context.window_manager.invoke_props_dialog(
+            self, width=420, title=title, confirm_text=button
+        )
+
+    def draw(self, context):
+        from .. import update_manager
+        from ..ui_strings import ADDON_VERSION
+
+        state = update_manager.get_cached_state()
+        col = self.layout.column(align=True)
+        if state["installed_version"]:
+            col.label(text=f"UAL {state['installed_version']} is installed.", icon="CHECKMARK")
+            col.label(text="Save your work, then close and reopen Blender to use it.")
+            return
+        result = state["result"] or {}
+        page = str(result.get("download_page_url") or "")
+        if state["install_error"]:
+            col.label(text=state["install_error"], icon="ERROR")
+            col.label(text="You can also download the new version from the website.")
+        else:
+            col.label(text=f"UAL {result.get('latest_version')} is out. You have {ADDON_VERSION}.")
+            for line in update_manager.highlights(result.get("release_notes") or ""):
+                col.label(text=line, icon="DOT")
+            col.separator()
+            col.label(text="Your library, settings and favorites stay. Restart Blender afterwards.")
+        if page:
+            row = self.layout.row(align=True)
+            op = row.operator("ual.open_website", text="What's New", icon="URL")
+            op.url = page.rsplit("/", 1)[0] + "/changelog"
+            op = row.operator("ual.open_website", text="Download Page", icon="URL")
+            op.url = page
+        if not state["install_error"]:
+            self.layout.prop(self, "skip")
+
+    def cancel(self, context):
+        from .. import update_manager
+
+        if self.skip:
+            result = update_manager.get_cached_state()["result"] or {}
+            update_manager.remember(update_skipped_version=str(result.get("latest_version") or ""))
+            _tag_redraw_all()
+
+    def execute(self, context):
+        from .. import update_manager
+
+        if update_manager.get_cached_state()["installed_version"]:
+            return {"FINISHED"}
+        try:
+            bpy.ops.ual.download_and_install_update()
+        except RuntimeError as exc:
+            _report_error(self, exc)
+            return {"CANCELLED"}
         return {"FINISHED"}
 
 
@@ -3897,6 +4008,7 @@ def ensure_assets_view_shows_index(
 
 
 _CLASSES = (
+    UAL_OT_restore_previous_world,
     UAL_OT_sync_prefs_to_config,
     UAL_OT_open_preferences,
     UAL_OT_auth_required,
@@ -3928,6 +4040,7 @@ _CLASSES = (
     UAL_OT_disconnect_account,
     UAL_OT_check_for_updates,
     UAL_OT_download_and_install_update,
+    UAL_OT_update_notice,
     UAL_OT_health_check,
     UAL_OT_send_diagnostics_report,
     UAL_OT_import_drop_path,

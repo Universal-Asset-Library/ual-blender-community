@@ -232,6 +232,8 @@ ACTION_ICONS = {
     "search": "VIEWZOOM",
     "import": "IMPORT",
     "drop": "MOUSE_LMB_DRAG",
+    "drop_settle": "PHYSICS",
+    "drop_options": "DOWNARROW_HLT",
     "drop_from_disk": "FILEBROWSER",
     "asset_bar": "SEQ_PREVIEW",
     "refresh_list": "FILE_REFRESH",

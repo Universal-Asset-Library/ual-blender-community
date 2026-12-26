@@ -19,9 +19,10 @@ from . import paths
 from . import thumbnails
 
 MESH_EXT = {".fbx", ".obj", ".glb", ".gltf", ".stl", ".usd", ".usda", ".usdc", ".usdz", ".abc", ".ply"}
-# Geo import formats only — ambientCG materials may ship a USD preview capsule
-# that must not flip the tile to mesh (Metal 049 A + .usdc).
-IMPORT_MESH_EXT = MESH_EXT - {".usd", ".usda", ".usdc", ".usdz"}
+_USD_EXT = {".usd", ".usda", ".usdc", ".usdz"}
+IMPORT_MESH_EXT = MESH_EXT - _USD_EXT
+# ambientCG materials ship a USD preview (Metal049A_2K-JPG.usdc) that is no model
+_USD_PREVIEW_RE = re.compile(r"_\d+k-(?:jpg|png)$", re.I)
 HDRI_EXT = {".hdr", ".exr"}
 TEXTURE_EXT = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".tga", ".exr", ".webp", ".bmp"}
 # Include Poly Haven / ambientCG abbreviations so mesh+map folders count as PBR sets
@@ -122,8 +123,17 @@ def _dir_has_mesh(filenames: List[str]) -> bool:
     return any(file_extension(n) in MESH_EXT for n in filenames)
 
 
-def _dir_has_import_mesh(filenames: List[str]) -> bool:
-    return any(file_extension(n) in IMPORT_MESH_EXT for n in filenames)
+def _dir_has_import_mesh(filenames: List[str], usd: bool = True) -> bool:
+    """True for real models; USD files that only preview a material do not count."""
+    lower = {n.lower() for n in filenames}
+    for name in lower:
+        ext = file_extension(name)
+        if ext in IMPORT_MESH_EXT:
+            return True
+        stem = name[: -len(ext)] if ext else name
+        if usd and ext in _USD_EXT and stem + ".mtlx" not in lower and not _USD_PREVIEW_RE.search(stem):
+            return True
+    return False
 
 
 def _is_texture_dir_name(name: str) -> bool:
@@ -240,10 +250,10 @@ def _path_has_mesh(path: str, *, max_depth: int = 3) -> bool:
     return False
 
 
-def _path_has_import_mesh(path: str, *, max_depth: int = 3) -> bool:
+def _path_has_import_mesh(path: str, *, max_depth: int = 3, usd: bool = True) -> bool:
     """Like ``_path_has_mesh`` but ignores USD preview files in material packs."""
     if os.path.isfile(path):
-        return file_extension(path) in IMPORT_MESH_EXT
+        return _dir_has_import_mesh([os.path.basename(path)], usd)
     if not os.path.isdir(path):
         return False
     root = os.path.normpath(path)
@@ -253,7 +263,7 @@ def _path_has_import_mesh(path: str, *, max_depth: int = 3) -> bool:
         if depth > max_depth:
             dirnames[:] = []
             continue
-        if _dir_has_import_mesh(filenames):
+        if _dir_has_import_mesh(filenames, usd):
             return True
     return False
 
@@ -267,7 +277,7 @@ def resolve_asset_type(path: str, hint: Optional[str] = None) -> Optional[str]:
     classified = classify_path(path) if path else None
 
     if manifest in {"material_set", "texture", "hdri"}:
-        if manifest in {"material_set", "texture"} and _path_has_import_mesh(path):
+        if manifest in {"material_set", "texture"} and _path_has_import_mesh(path, usd=False):
             pass
         else:
             return manifest
@@ -381,11 +391,12 @@ def _package_record(
     raw_type = str((bundle or {}).get("asset_type") or "")
     asset_type = canonical_import_type(raw_type) or "mesh"
     has_tex_child = any(_is_texture_dir_name(d) for d in (dirnames or []))
-    if _dir_has_import_mesh(filenames) or _path_has_import_mesh(dirpath):
+    # A package saved as a material stays one when only a USD file comes with it
+    if _path_has_import_mesh(dirpath, usd=asset_type not in {"material_set", "texture"}):
         asset_type = "mesh"
     elif _looks_like_pbr_folder(dirpath, filenames) or has_tex_child:
         asset_type = "material_set"
-    elif not _dir_has_import_mesh(filenames):
+    else:
         # Bundle/path said mesh but folder has no mesh file (texture/HDRI pack)
         if any(file_extension(n) in HDRI_EXT for n in filenames):
             asset_type = "hdri"

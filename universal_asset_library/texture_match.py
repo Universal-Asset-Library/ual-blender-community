@@ -24,20 +24,12 @@ CORE_CHANNELS = (
 CHANNELS = (
     "albedo", "normal", "roughness", "metalness", "ao", "displacement",
     "opacity", "emissive", "specular", "translucency", "transmission",
-    "fuzz", "cavity", "curvature",
+    "fuzz", "cavity", "curvature", "gloss",
 )
 
 RAW_CHANNELS = frozenset(
     {"normal", "roughness", "metalness", "ao", "displacement", "opacity",
-     "cavity", "curvature", "transmission"}
-)
-
-MEGASCANS_PACKED_MAPS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
-    (r"(?i)_ORM(?:$|_\d|[._])", ("ao", "roughness", "metalness")),
-    (r"(?i)_ORDp(?:$|_\d|[._])", ("ao", "roughness", "displacement")),
-    (r"(?i)_ORD(?:$|_\d|[._])", ("ao", "roughness", "displacement")),
-    (r"(?i)_ORT(?:$|_\d|[._])", ("ao", "roughness", "transmission")),
-    (r"(?i)_ARM(?:$|_\d|[._])", ("ao", "roughness", "metalness")),
+     "cavity", "curvature", "transmission", "gloss"}
 )
 
 ORM_PACKED = {"ao": "r", "roughness": "g", "metalness": "b"}
@@ -53,7 +45,7 @@ PACKED_MAP_SUFFIX_LAYOUTS: Tuple[Tuple[str, Dict[str, str]], ...] = (
 )
 
 _GENERIC_MESH_STEMS = frozenset({"scene", "model", "mesh", "asset", "main", "root", "geometry", "default"})
-_UDIM_TILE_RE = re.compile(r"(?:^|[._-])(1\d{3})(?:$|[._-])")
+_UDIM_TILE_RE = re.compile(r"(?<![0-9A-Za-z])1\d{3}(?![0-9A-Za-z])")
 
 
 def file_extension(path: str) -> str:
@@ -65,10 +57,182 @@ def empty_texture_set() -> TextureSet:
     return {ch: "" for ch in CHANNELS}
 
 
+# --- Map names: only the *end* of a name says what a map is -------------------
+# "rusty_metal_diff_1k" is a colour map, "T_Rock_BC" and "Rock-Base Color" too.
+_NAME_TOKENS = {
+    "albedo": (
+        "albedo", "alb", "basecolor", "basecolour", "color", "colour", "col", "coll",
+        "diffuse", "diff", "bc", "bca", "bco", "bo", "albedotransparency",
+    ),
+    "normal": (
+        "normal", "normals", "normalmap", "normalgl", "normaldx", "normalopengl",
+        "normaldirectx", "norgl", "nordx", "nor", "nrm", "norm", "nt",
+    ),
+    "roughness": ("roughness", "rough"),
+    "metalness": ("metalness", "metallic", "metal"),
+    "ao": ("ao", "ambientocclusion", "occlusion", "mixedao"),
+    "displacement": ("displacement", "disp", "height", "heightmap"),
+    "opacity": ("opacity", "alpha", "opacitymask"),
+    "emissive": ("emissive", "emission", "emit"),
+    "specular": ("specular", "spec", "specularmap"),
+    "translucency": ("translucency", "translucent"),
+    "transmission": ("transmission",),
+    "fuzz": ("fuzz",),
+    "cavity": ("cavity",),
+    "curvature": ("curvature",),
+    "gloss": ("gloss", "glossiness", "smoothness"),  # inverted roughness
+    # Recognized so nothing else claims them; "bump" stands in for a missing height map
+    "bump": ("bump",),
+    "": ("roughao", "mask", "anisotropyrotation", "anisotropystrength", "specior", "preview", "thumb"),
+}
+_CHANNEL_OF = {name: channel for channel, names in _NAME_TOKENS.items() for name in names}
+# One letter is only trusted next to a sibling map ("T_Rock_D" + "T_Rock_N")
+_LETTERS = {
+    "b": "albedo", "d": "displacement", "n": "normal", "r": "roughness", "m": "metalness",
+    "h": "displacement", "e": "emissive",
+}
+_RMA_PACKED = {"roughness": "r", "metalness": "g", "ao": "b"}
+_MRA_PACKED = {"metalness": "r", "roughness": "g", "ao": "b"}
+_PACKED_OF = {
+    "orm": ORM_PACKED, "arm": ORM_PACKED, "aorm": ORM_PACKED,
+    "occlusionroughnessmetallic": ORM_PACKED, "aoroughnessmetallic": ORM_PACKED,
+    "metallicroughness": {"roughness": "g", "metalness": "b"},  # glTF
+    "metallicsmoothness": {"metalness": "r", "gloss": "a"},  # Unity
+    "ord": ORD_PACKED, "ordp": ORD_PACKED, "ort": ORT_PACKED,
+    "rma": _RMA_PACKED, "rmao": _RMA_PACKED, "mra": _MRA_PACKED, "mrao": _MRA_PACKED,
+}
+_SPLIT_RE = re.compile(r"[\s._-]+")
+# Size, file kind, LOD, or tile written after the map name
+_TAIL_RE = re.compile(r"(?:\d+k|\d+|lod\d*|v\d+|jpe?g|png|exr|tiff?|tga|lq|hq|sq)$")
+_SIZE_RE = re.compile(r"(?:\d+k|512|1024|2048|4096|8192|lod\d*|jpe?g|png|exr|tiff?|tga)$")
+_TILE_END_RE = re.compile(r"_1\d{3}$")
+_PREFIXES = {"t", "m", "mi", "mat", "sm", "sk", "tex"}
+
+
+def _family_key(tokens: Sequence[str]) -> str:
+    tokens = [t for t in tokens if t]
+    while len(tokens) > 1 and _SIZE_RE.match(tokens[-1]):
+        tokens.pop()
+    while len(tokens) > 1 and tokens[0] in _PREFIXES:
+        tokens.pop(0)
+    return "_".join(tokens)
+
+
+def family_name(name: str) -> str:
+    """Comparable name of a mesh, material or texture set: ``T_Rock_4K`` → ``rock``."""
+    return _family_key(_SPLIT_RE.split(str(name or "").lower()))
+
+
+def split_map_name(stem: str) -> Tuple[str, str]:
+    """``(family, map token)`` of a texture; the token is ``""`` when nothing is known."""
+    tokens = [t for t in _SPLIT_RE.split((stem or "").lower()) if t]
+    end = len(tokens)
+    while end > 1 and _TAIL_RE.match(tokens[end - 1]):
+        end -= 1
+    for count in (3, 2, 1):
+        if count > end:
+            continue
+        word = "".join(tokens[end - count : end])
+        # "coll1", "normal2": numbered layers of the same map
+        for token in (word, word.rstrip("0123456789")):
+            if token in _CHANNEL_OF or token in _PACKED_OF or token in _LETTERS:
+                return _family_key(tokens[: end - count]), token
+    return _family_key(tokens), ""
+
+
+def classify_maps(files: Sequence[str]) -> List[Tuple[str, str, str]]:
+    """``(path, family, channel)`` per file.
+
+    Channel is ``packed`` for ORM-style maps, ``other`` for known maps UAL does not
+    use, and ``""`` when the name says nothing.
+    """
+    rows = [(f, *split_map_name(os.path.splitext(os.path.basename(f))[0])) for f in files]
+    # "body_1001_color" + "body_1002_color": tiles of one set, not two sets
+    first_tiles = {family[:-5] for _f, family, _t in rows if family.endswith("_1001")}
+    rows = [
+        (f, family[:-5] if _TILE_END_RE.search(family) and family[:-5] in first_tiles else family, t)
+        for f, family, t in rows
+    ]
+    members: Dict[str, set] = {}
+    for _f, family, token in rows:
+        if token:
+            members.setdefault(family, set()).add(token)
+    out = []
+    for path, family, token in rows:
+        if token in _PACKED_OF:
+            channel = "packed"
+        elif token in _LETTERS and token not in _CHANNEL_OF:
+            others = members[family] - {token}
+            channel = _LETTERS[token] if others else ""
+            if token == "d" and not any(
+                _CHANNEL_OF.get(o) == "albedo" or o == "b" for o in others
+            ):
+                channel = "albedo" if others else ""  # Unreal: D = diffuse
+            if not channel:
+                family = _family_key(
+                    _SPLIT_RE.split(os.path.splitext(os.path.basename(path))[0].lower())
+                )
+        elif token:
+            channel = _CHANNEL_OF[token] or "other"
+        else:
+            channel = ""
+        out.append((path, family, channel))
+    return out
+
+
+def group_texture_files(files: Sequence[str]) -> Dict[str, List[str]]:
+    """Files per texture set, biggest set first, so maps of two materials never mix."""
+    groups: Dict[str, List[str]] = {}
+    channels: Dict[str, set] = {}
+    for path, family, channel in classify_maps(files):
+        groups.setdefault(family, []).append(path)
+        channels.setdefault(family, set()).add(channel)
+    has_color = [f for f in groups if channels[f] & {"albedo"}]
+    if len(has_color) == 1:
+        # One material whose maps are not named alike (or extra maps for it)
+        home = has_color[0]
+        return {home: groups[home] + [p for f, ps in groups.items() if f != home for p in ps]}
+    useful = {f: len(channels[f] - {"", "other"}) for f in groups}
+    if not any(useful.values()):
+        return {"": list(files)} if files else {}
+    order = sorted((f for f in groups if useful[f]), key=lambda f: (-useful[f], f))
+    return {f: groups[f] for f in order}
+
+
+def texture_set_of_file(path: str) -> List[str]:
+    """The files that belong with one texture, from its own folder only."""
+    folder = os.path.dirname(path)
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return [path]
+    files = [os.path.join(folder, n) for n in names if not n.startswith(".") and _is_texture(n)]
+    rows = classify_maps(files)
+    key = os.path.normcase(os.path.normpath(path))
+    family = next((f for p, f, _c in rows if os.path.normcase(os.path.normpath(p)) == key), "")
+    mine = [p for p, f, _c in rows if f == family]
+    return mine or [path]
+
+
+def normal_map_is_directx(path: str, setting: str = "OPENGL") -> bool:
+    """What the file name says wins; the setting decides for unmarked maps."""
+    stem = os.path.splitext(os.path.basename(path or ""))[0]
+    if _NORMAL_GL_RE.search(stem):
+        return False
+    if _NORMAL_DX_RE.search(stem):
+        return True
+    return str(setting or "OPENGL").upper() == "DIRECTX"
+
+
 def packed_map_layout(file_path: str) -> Optional[Dict[str, str]]:
     if not file_path:
         return None
     stem = os.path.splitext(os.path.basename(file_path))[0]
+    token = split_map_name(stem)[1]
+    if token in _PACKED_OF:
+        return dict(_PACKED_OF[token])
+    if token:
+        return None  # "robot_arm_diff" is a colour map
     for pattern, layout in PACKED_MAP_SUFFIX_LAYOUTS:
         if re.search(pattern, stem, re.IGNORECASE):
             return dict(layout)
@@ -91,15 +255,9 @@ def packed_channel_letter(texture_set: TextureSet, channel: str, file_path: str)
 
 def _apply_packed_maps(texture_set: TextureSet, files: Sequence[str]) -> None:
     for full_path in files:
-        stem = os.path.splitext(os.path.basename(full_path))[0]
-        for pattern, channels in MEGASCANS_PACKED_MAPS:
-            if not re.search(pattern, stem, re.IGNORECASE):
-                continue
-            path = normalize_texture_path(full_path)
-            for channel in channels:
-                if not texture_set.get(channel):
-                    texture_set[channel] = path
-            break
+        for channel in packed_map_layout(full_path) or ():
+            if not texture_set.get(channel):
+                texture_set[channel] = normalize_texture_path(full_path)
 
 
 def expand_packed_maps_in_texture_set(texture_set: TextureSet) -> None:
@@ -118,10 +276,31 @@ def expand_packed_maps_in_texture_set(texture_set: TextureSet) -> None:
 
 
 def normalize_texture_path(path: str) -> str:
+    """Clean path; one tile of a UDIM set becomes ``rock_<UDIM>.png``.
+
+    ``rock_1024.png`` is a size and a lone ``scan_1001.png`` a plain picture: it takes
+    tile 1001 and at least one more on disk.
+    """
     normalized = os.path.normpath(path)
-    stem = os.path.splitext(normalized)[0]
-    match = _UDIM_TILE_RE.search(os.path.basename(stem))
-    return normalized.replace(match.group(1), "<UDIM>", 1) if match else normalized
+    folder, name = os.path.split(normalized)
+    stem = os.path.splitext(name)[0]
+    names = None
+    for match in _UDIM_TILE_RE.finditer(stem):
+        head, tail = name[: match.start()], name[match.end() :]
+        if names is None:
+            try:
+                names = os.listdir(folder or ".")
+            except OSError:
+                return normalized
+        tiles = {
+            n[len(head) : len(head) + 4]
+            for n in names
+            if len(n) == len(name) and n.startswith(head) and n.endswith(tail)
+        }
+        tiles = {t for t in tiles if t.isdigit() and 1001 <= int(t) <= 1999}
+        if len(tiles) > 1 and "1001" in tiles:
+            return os.path.join(folder, f"{head}<UDIM>{tail}")
+    return normalized
 
 
 @dataclass
@@ -213,7 +392,7 @@ PROFILES: Dict[str, NamingProfile] = {
         "normal": (r"(?i)_?(normalgl|normaldx|normal|nrm|nor)(?=[._]|$)",),
         "roughness": (r"(?i)_?(roughness|rough)(?=[._]|$)",),
         "metalness": (r"(?i)_?(metalness|metallic|metal)(?=[._]|$)",),
-        # Do not match bare "orm" here — packed ORM is handled by MEGASCANS_PACKED_MAPS
+        # Do not match bare "orm" here — packed ORM is handled by _PACKED_OF
         "ao": (r"(?i)_?(ao|ambientocclusion|ambient_occlusion|occlusion)(?=[._]|$)",),
         "displacement": (r"(?i)_?(displacement|disp|height)(?=[._]|$)",),
         "opacity": (r"(?i)_?(opacity|alpha)(?=[._]|$)",),
@@ -262,7 +441,7 @@ def _iter_texture_files(directory: str, mesh_path: Optional[str] = None, *, max_
             dirnames[:] = []
             continue
         dirnames[:] = [d for d in dirnames if d and not d.startswith(".") and d.lower() != "__macosx"]
-        for name in filenames:
+        for name in sorted(filenames):
             if name.startswith("."):
                 continue
             full = os.path.join(root, name)
@@ -307,6 +486,7 @@ def texture_set_ready_for_principled(maps: Dict[str, str]) -> bool:
         "displacement",
         "transmission",
         "specular",
+        "gloss",
     ):
         if maps.get(key):
             return True
@@ -363,10 +543,10 @@ def _prefer_albedo_bo(texture_set: TextureSet, files: Sequence[str]) -> None:
 
 
 _NORMAL_STEM_RE = re.compile(
-    r"(?i)(?:normalgl|normaldx|nor_gl|nor_dx|normal|nrm|nor)(?:_|$|\.)|_N$"
+    r"(?i)(?:normalgl|normaldx|nor_gl|nor_dx|normal|nrm|nor)(?:[_\-. ]|$)|_N$"
 )
-_NORMAL_GL_RE = re.compile(r"(?i)(?:nor_gl|normalgl|normal_gl)")
-_NORMAL_DX_RE = re.compile(r"(?i)(?:nor_dx|normaldx|normal_dx)")
+_NORMAL_GL_RE = re.compile(r"(?i)(?:nor|normal)[_\-. ]?(?:gl|opengl)(?![a-z])")
+_NORMAL_DX_RE = re.compile(r"(?i)(?:nor|normal)[_\-. ]?(?:dx|directx)(?![a-z])")
 
 
 def prefer_normal_map_variant(
@@ -434,11 +614,20 @@ def _match_files(files: Sequence[str], profile_name: Optional[str], directory: s
 
     profile = _resolve_profile(resolved)
     texture_set = empty_texture_set()
-    for full_path in files:
+    rows = classify_maps(files)
+    for full_path, _family, channel in rows:
+        if channel in texture_set and not texture_set[channel]:
+            texture_set[channel] = normalize_texture_path(full_path)
+    for full_path, _family, channel in rows:
+        if channel == "bump" and not texture_set["displacement"]:
+            texture_set["displacement"] = normalize_texture_path(full_path)
+        if channel:
+            continue
+        # Unusual name: fall back to the patterns of the naming profile
         stem = os.path.splitext(os.path.basename(full_path))[0]
-        for channel, patterns in profile.patterns.items():
-            if not texture_set[channel] and _match_channel(stem, patterns):
-                texture_set[channel] = normalize_texture_path(full_path)
+        for name, patterns in profile.patterns.items():
+            if not texture_set[name] and _match_channel(stem, patterns):
+                texture_set[name] = normalize_texture_path(full_path)
 
     if resolved == "megascans":
         _prefer_albedo_bo(texture_set, files)
@@ -560,10 +749,85 @@ def find_sidecar_texture_folders(mesh_path: str) -> List[str]:
 
     _add_named_and_res(parent)
     _add(parent)
-    grand = os.path.dirname(parent)
-    if grand and os.path.isdir(grand):
-        _add_named_and_res(grand)
-        _add(grand)
+    # "rock/source/rock.fbx" + "rock/textures/": one level up, but only the map folders
+    if os.path.basename(parent).lower() in _MESH_FOLDERS:
+        _add_named_and_res(os.path.dirname(parent))
+    return out
+
+
+_MESH_FOLDERS = {
+    "source", "mesh", "meshes", "geo", "geometry", "fbx", "obj", "gltf", "glb", "usd", "model",
+}
+_MESH_FILE_EXT = {
+    ".fbx", ".obj", ".glb", ".gltf", ".stl", ".usd", ".usda", ".usdc", ".usdz", ".abc", ".ply",
+}
+
+
+def _related(left: str, right: str) -> bool:
+    """``rock`` ~ ``rock_moss``; whole words only, so ``car`` is not ``carpet``."""
+    a, b = left.split("_"), right.split("_")
+    short, long = (a, b) if len(a) <= len(b) else (b, a)
+    return bool(short[0]) and long[: len(short)] == short
+
+
+def find_mesh_texture_sets(path: str, mesh_file: str) -> Dict[str, List[str]]:
+    """Texture files per material for a mesh, never those of a neighbouring asset.
+
+    A package folder (``path`` is a folder) belongs to one asset. For a loose mesh
+    file only maps beside it count, and with several meshes there only maps that
+    carry its name.
+    """
+    files: List[str] = []
+    if os.path.isdir(path):
+        files = _iter_texture_files(path, max_depth=4)
+        return group_texture_files(_one_size(files))
+    folder = os.path.dirname(mesh_file)
+    nested = False
+    for candidate in find_sidecar_texture_folders(mesh_file):
+        beside = _same_file(candidate, folder)
+        for name in _iter_texture_files(candidate, max_depth=0 if beside else 3):
+            if name not in files:
+                files.append(name)
+                nested = nested or (
+                    not beside and not _same_file(os.path.dirname(name), candidate)
+                )
+    groups = group_texture_files(_one_size(files))
+    stem = family_name(os.path.splitext(os.path.basename(mesh_file))[0])
+    by_name: Dict[str, List[str]] = {}
+    for file_path, family, _channel in classify_maps(files):
+        if _related(family, stem):
+            by_name.setdefault(family, []).append(file_path)
+    if by_name:
+        named = group_texture_files(_one_size([p for ps in by_name.values() for p in ps]))
+        if any(named):
+            return named
+    try:
+        meshes = {
+            family_name(os.path.splitext(n)[0])
+            for n in os.listdir(folder)
+            if os.path.splitext(n)[1].lower() in _MESH_FILE_EXT
+        }
+    except OSError:
+        meshes = {stem}
+    # Nothing carries the mesh's name: fine for a lone model, a guess for a library
+    alone = len(meshes) <= 1 and (not nested or _in_online_package(mesh_file))
+    return groups if alone else {}
+
+
+def _in_online_package(path: str) -> bool:
+    return "/online downloads/" in path.replace("\\", "/").lower()
+
+
+def _one_size(files: Sequence[str]) -> List[str]:
+    """Drop the same map in other sizes (``1K/`` and ``4K/``): first folder wins."""
+    seen = set()
+    out = []
+    for path, family, channel in classify_maps(files):
+        key = (family, split_map_name(os.path.splitext(os.path.basename(path))[0])[1])
+        if channel and key in seen:
+            continue
+        seen.add(key)
+        out.append(path)
     return out
 
 

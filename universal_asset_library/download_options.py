@@ -59,7 +59,7 @@ class SourceDownloadCaps:
 
 # Per-platform download memory — keep in sync with docs/online-sources.md
 SOURCE_DOWNLOAD_CAPS = {
-    "polyhaven": SourceDownloadCaps("resolution", "1K–8K", "choice", "HDR/glTF"),
+    "polyhaven": SourceDownloadCaps("resolution", "1K–8K", "choice", "JPG/HDR/glTF"),
     "ambientcg": SourceDownloadCaps("resolution", "1K–8K", "choice", "ZIP/maps"),
     "gpuopen": SourceDownloadCaps("resolution", "1K–8K", "bit_depth", "8/16-bit"),
     "lazytextures": SourceDownloadCaps("resolution", "1K–8K", "choice", "ZIP/maps"),
@@ -151,7 +151,7 @@ def source_uses_download_resolution(source_id: str) -> bool:
 def source_resolution_help(source_id: str) -> str:
     sid = (source_id or "").strip().lower()
     return {
-        "polyhaven": "Textures & HDRIs (meshes often ignore tier)",
+        "polyhaven": "Textures, HDRIs & models",
         "ambientcg": "Material / HDRI / model ZIP size",
         "gpuopen": "MaterialX package size (1k–8k)",
         "lazytextures": "Archive / map tier",
