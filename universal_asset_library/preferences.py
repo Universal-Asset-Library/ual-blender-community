@@ -809,9 +809,8 @@ class UAL_AddonPreferences(AddonPreferences):
     )
     material_import_automap: BoolProperty(
         name="Auto-map textures (Smart UV)",
-        description="Add UVs to meshes that have none, so textures show on them",
         description=(
-            "When applying materials, run Smart UV Project if the mesh has no usable UVs. "
+            "Add UVs (Smart UV Project) to meshes that have none, so textures show on them. "
             "Has no effect when Apply material is off"
         ),
         default=True,
